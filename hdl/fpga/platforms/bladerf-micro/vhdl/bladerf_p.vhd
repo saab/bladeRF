@@ -317,6 +317,8 @@ package bladerf_p is
         adf_chip_enable : std_logic;
         rx_mux_sel      : std_logic_vector(2 downto 0);
         usb_speed       : std_logic;
+        fft_cfg         : std_logic_vector(5 downto 0);  -- FFT: size/window/decimation
+        fft_wb          : std_logic;                     -- FFT: slot pair = one channel
     end record;
 
     type nios_gpi_t is record
@@ -519,6 +521,8 @@ package body bladerf_p is
         variable rv : std_logic_vector(31 downto 0) := (others => 'U');
     begin
         rv(31 downto 30) := x.xb_mode;
+        rv(29)           := x.fft_wb;
+        rv(27 downto 22) := x.fft_cfg;
         rv(21)           := x.highly_packed_en;
         rv(20)           := x.eightbit_en;
         rv(19)           := x.packet_en;
@@ -599,6 +603,8 @@ package body bladerf_p is
         variable rv : nios_gpo_t;
     begin
         rv.xb_mode         := x(31 downto 30);
+        rv.fft_wb          := x(29);
+        rv.fft_cfg         := x(27 downto 22);
         rv.highly_packed_en:= x(21);
         rv.eightbit_en     := x(20);
         rv.packet_en       := x(19);

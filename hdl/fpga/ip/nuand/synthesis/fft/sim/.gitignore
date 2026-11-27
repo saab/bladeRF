@@ -1,0 +1,10 @@
+*.cf
+*.o
+tb_fft_rx
+tb_fft_bpf
+tb_fft_bpf_regs
+tb_fft_cdc
+stim*.txt
+out*.txt
+coefs_*.txt
+__pycache__/
