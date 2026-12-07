@@ -40,3 +40,26 @@ ip-generate \
     --component-param=gui_phase_shift0="0.0 ps" \
     --component-param=gui_duty_cycle0="50%" \
 
+
+# FFT core PLL (fft revision only): 38.4 MHz * 26 / 8 = 124.8 MHz, above the
+# 122.88 MSPS peak FFT input rate. See fft_rx_cdc.vhd.
+if [ "${rev}" == "fft" ]; then
+echo "Build FFT PLL"
+ip-generate \
+    --output-directory="fft_pll" \
+    --output-name="fft_pll" \
+    --remove-qsys-generate-warning \
+    --file-set=QUARTUS_SYNTH \
+    --language=VHDL \
+    --component-name="altera_pll" \
+    --part=${DEVICE} \
+    --component-param=gui_pll_mode="Integer-N PLL" \
+    --component-param=gui_operation_mode="normal" \
+    --component-param=gui_pll_auto_reset="On" \
+    --component-param=gui_use_locked="True" \
+    --component-param=gui_number_of_clocks="1" \
+    --component-param=gui_reference_clock_frequency="38.4 MHz" \
+    --component-param=gui_output_clock_frequency0="124.8 MHz" \
+    --component-param=gui_phase_shift0="0.0 ps" \
+    --component-param=gui_duty_cycle0="50%"
+fi

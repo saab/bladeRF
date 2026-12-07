@@ -124,6 +124,9 @@ make_revision foxhunt
 # Create the wlan
 make_revision wlan
 
+# Create the fft (hosted + on-FPGA FFT, RX_MUX_FFT)
+make_revision fft
+
 
 # Projects created!
 puts "${PROJECT_NAME} projects created!"
