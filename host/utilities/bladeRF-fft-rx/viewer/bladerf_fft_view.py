@@ -14,6 +14,8 @@ every frame header and plots the result with pyqtgraph.
 Band-pass: with a bitstream that has the FFT band-pass (63-tap FIR in front
 of the FFT), "Band-pass" selects the band of interest: offset from the
 centre frequency and width, or drag the shaded region on the spectrum.
+While it is on, "Colors" scales the waterfall to the pass band (auto or
+manual limits) instead of the full span.
 
 Integrity counters in the status bar:
   bad hdr  frames whose magic word matched but the header check failed
@@ -25,7 +27,10 @@ processor on every received frame (see pdw.py): per-bin noise floor,
 threshold detection, time-frequency clustering into pulses, and a PDW per
 pulse (TOA, PW, RF, BW, PA, SNR, and the RX1-RX2 phase in MIMO). A simple
 emitter list groups the PDWs by RF and PW and estimates the PRI. --pdw-log
-appends every PDW to a CSV file.
+appends every PDW to a CSV file. With the band-pass on, only the pass band is
+searched, and every filter change restarts the noise floor. The RF axis of the
+RF/TOA plot follows the spectrum, or the pass band with "Sync to passband";
+drag or zoom its time axis to look back, "Sync time" returns to live.
 """
 import argparse
 import ctypes as C
@@ -75,6 +80,36 @@ BPF_REG_ID, BPF_REG_INFO, BPF_REG_CTRL, BPF_REG_COMMIT = 0x000, 0x004, 0x008, 0x
 BPF_REG_COEF0 = 0x400
 BPF_ID = 0x42504631
 BPF_KAISER_BETA = 7.0
+
+
+def band_bins(n, hdr, f0, bw):
+    """[first, last+1) FFT bins of a pass band (f0, bw / sample rate), at
+    least 3 bins, without the header bins."""
+    lo = int(np.ceil((f0 - bw / 2 + 0.5) * n))
+    hi = int(np.floor((f0 + bw / 2 + 0.5) * n)) + 1
+    if hi - lo < 3:
+        lo = int(round((f0 + 0.5) * n)) - 1
+        hi = lo + 3
+    lo = min(max(lo, hdr), n - 3)
+    return lo, max(min(hi, n), lo + 3)
+
+
+def band_levels(row, n, hdr, f0, bw):
+    """(low, high) dB colour limits for the pass band of one waterfall row.
+    f0, bw: band offset and width / sample rate. Leaves out the filter skirts
+    (half the 0.07 x rate transition on each side, but keeps the middle
+    quarter of the band), the header bins and the LO/DC residue. None if
+    nothing is left."""
+    cols = len(row)
+    step = n // cols
+    x = (np.arange(cols) + 0.5) / cols - 0.5
+    ok = np.abs(x - f0) <= max(bw / 2 - 0.035, bw / 8, 0.5 / cols)
+    ok[:-(-hdr // step)] = False
+    ok[(n // 2 - 2) // step:(n // 2 + 2) // step + 1] = False
+    if not ok.any():
+        return None
+    v = row[ok]
+    return float(np.percentile(v, 5)), float(v.max())
 
 
 def bpf_design(f0, bw, half):
@@ -255,6 +290,8 @@ class Acquisition(threading.Thread):
         self.nacc = None         # frames summed per stream
         self.stats = dict(frames=0, bad=0, gaps=0, exp=0, words=0, timeouts=0, error=None, running=False,
                           phase="starting", bpf="?")
+        self.bpf_active = None      # (offset_hz, bw_hz) while the band-pass is on
+        self.pdw_hold = 0.0         # no frames to the pulse processor before this time
 
     # -- called from the GUI thread ------------------------------------------
     def set_live(self, **kw):
@@ -288,6 +325,7 @@ class Acquisition(threading.Thread):
         bypass it (None). Sets stats["bpf"]; never touches the wishbone bus
         unless the bitstream flags the registers (no slave = Nios stall)."""
         c = self.cfg
+        self.bpf_active = None
         g = C.c_uint32()
         check(lib.bladerf_config_gpio_read(dev, C.byref(g)), "config_gpio_read")
         if not g.value & GPIO_BPF_PRESENT:
@@ -309,6 +347,11 @@ class Acquisition(threading.Thread):
                 check(lib.bladerf_wishbone_master_write(dev, BPF_REG_COEF0 + 4 * m, w), "bpf coef")
             check(lib.bladerf_wishbone_master_write(dev, BPF_REG_COMMIT, 1), "bpf commit")
         check(lib.bladerf_wishbone_master_write(dev, BPF_REG_CTRL, 1 if bp else 0), "bpf ctrl")
+        self.bpf_active = bp
+        # samples filtered the old way are still in flight: keep them from the
+        # pulse processor, they would spoil its new noise floor
+        words = c["rate"] * c["nch"] / 4 ** c["decim"]
+        self.pdw_hold = time.time() + min(2.0, 0.2 + 2 * RX_WORDS / words)
         with self.lock:
             self.stats["bpf"] = (f"{bp[0] / 1e6:+.3f} MHz, {bp[1] / 1e6:.3f} MHz wide"
                                  if bp else "off")
@@ -327,7 +370,7 @@ class Acquisition(threading.Thread):
         channel 1 for the phase difference when the frames are in lockstep)."""
         c = self.cfg
         geom = (c["freq"], c["rate"], c["n"], bool(c["window"]),
-                4 if c["oversample"] else 2, step)
+                4 if c["oversample"] else 2, step, self.bpf_active)
         ch0 = res[0][3]
         ch1 = res[1][3] if len(res) > 1 else []
         for j, (seq, exp, i, q) in enumerate(ch0):
@@ -377,7 +420,7 @@ class Acquisition(threading.Thread):
             self._bpf(dev)
 
             # sync_rx counts samples across all channels (interleaved per sample)
-            nsamp = 262144
+            nsamp = RX_WORDS
             dtype = np.int8 if over else np.int16
             buf = np.zeros(nsamp * 2, dtype)
             parsers = [FrameParser(c["n"], over) for _ in range(c["nch"])]
@@ -422,7 +465,7 @@ class Acquisition(threading.Thread):
                 want = self.pdw is not None and self.pdw.enabled
                 res = [ps.feed(buf[2 * k::2 * nch], buf[2 * k + 1::2 * nch], step, want)
                        for k, ps in enumerate(parsers)]
-                if want:
+                if want and wall >= self.pdw_hold:
                     self._post_pdw(res, wall, step)
                 with self.lock:
                     self.stats["words"] += nsamp
@@ -476,7 +519,8 @@ class PdwWorker(threading.Thread):
         self.lock = threading.Lock()
         self.stop_evt = threading.Event()
         self.new = []
-        self.stats = dict(pulses=0, dropped=0, load=0.0, open=0, floor=None, toa=0.0)
+        self.stats = dict(pulses=0, dropped=0, load=0.0, open=0, floor=None, toa=0.0,
+                          floor_n=0, floor_bin=0)
         self.log = None
         if log_path:
             fresh = not os.path.exists(log_path) or os.path.getsize(log_path) == 0
@@ -534,14 +578,16 @@ class PdwWorker(threading.Thread):
                 continue
             t0 = time.perf_counter()
             g, wall, seq, exp, i, q, other = item
-            freq, rate, n, window, hdr, step = g
+            freq, rate, n, window, hdr, step, band = g
+            b0, b1 = band_bins(n, hdr, band[0] / rate, band[1] / rate) if band else (hdr, n)
             tf = n / rate
             if self.wall0 is None:
                 self.wall0 = wall
             if g != geom:
-                # new geometry (retune, FFT change, restart): TOA continues
-                # from the wall clock (to within the USB buffering latency)
-                self._emit(self.proc.configure(*g, wall - self.wall0))
+                # new geometry (retune, FFT or band-pass change, restart): TOA
+                # continues from the wall clock (to within the USB buffering
+                # latency). Bins below the pass band count as header.
+                self._emit(self.proc.configure(freq, rate, n, window, b0, step, wall - self.wall0))
                 geom, last_seq = g, None
             # unwrap the 16-bit frame sequence numbers into absolute frames
             seq = seq.astype(np.int64)
@@ -556,11 +602,13 @@ class PdwWorker(threading.Thread):
             absn, last_seq, last_wall = int(absf[-1]), int(seq[-1]), wall
 
             sc = (2.0 ** (exp - FRAC_BITS)).astype(np.float32)
-            fi, fq = i.astype(np.float32), q.astype(np.float32)
+            cols = slice(b0 - hdr, b1 - hdr)
+            fi, fq = i[:, cols].astype(np.float32), q[:, cols].astype(np.float32)
             P = (fi * fi + fq * fq) * (sc * sc)[:, None]
             cross = None
             if other is not None:
                 exp1, i1, q1 = other
+                i1, q1 = i1[:, cols], q1[:, cols]
                 s01 = sc * (2.0 ** (exp1 - FRAC_BITS)).astype(np.float32)
 
                 def cross(rows, cols, fi=fi, fq=fq, i1=i1, q1=q1, s01=s01):
@@ -577,6 +625,7 @@ class PdwWorker(threading.Thread):
                 st["load"] = 0.9 * st["load"] + 0.1 * busy / max(span, 1e-9)
                 st["open"] = self.proc.n_open
                 st["floor"] = self.proc.floor_db()
+                st["floor_n"], st["floor_bin"] = n, b0
                 st["toa"] = self.proc.t_start + (absn - self.proc.abs0) * tf
         if self.log:
             self.log.close()
@@ -587,6 +636,9 @@ class PdwWorker(threading.Thread):
 # ---------------------------------------------------------------------------
 NORMAL_RATES = [5e6, 10e6, 20e6, 30.72e6, 40e6, 61.44e6]
 OVER_RATES = [61.44e6, 92.16e6, 122.88e6]
+RX_WORDS = 262144          # complex words per sync_rx call
+WFC_AUTO, WFC_MANUAL, WFC_FULL = range(3)     # "Colors" selector
+WFC_MIN_SPAN = 15.0        # dB, smallest automatic colour range (no signal in band)
 WATERFALL_ROWS = 300
 WATERFALL_COLS = 1024
 
@@ -642,6 +694,7 @@ def min_decim(rate, nch, over):
 PDW_KEEP = 50000          # PDWs kept in the GUI (table, plot, emitter list, export)
 PDW_TABLE_ROWS = 300
 PDW_PLOT_SPAN = 10.0      # seconds of TOA shown in the RF/TOA plot
+PDW_PLOT_POINTS = 8000    # most pulses drawn in it (thinned beyond that)
 EMITTER_SPAN = 10.0       # seconds of PDWs grouped into the emitter list
 
 
@@ -699,6 +752,7 @@ class Viewer(QtWidgets.QMainWindow):
         self.pdw_worker = PdwWorker(args.pdw_log)
         self.pdw_worker.start()
         self.pdw_all = np.zeros(0, pdw.PDW_DTYPE)
+        self.pdw_first = 0               # running number of pdw_all[0]
         self.pdw_rate = (time.time(), 0, 0.0)
 
         pg.setConfigOptions(antialias=False)
@@ -763,6 +817,23 @@ class Viewer(QtWidgets.QMainWindow):
             self.bpf_on.setChecked(True)
             self.bpf_off.setValue(args.bpf[0] / 1e6)
             self.bpf_bw.setValue(args.bpf[1] / 1e6)
+        # waterfall colours while the band-pass is on
+        self.wfc_mode = QtWidgets.QComboBox()
+        self.wfc_mode.addItems(["Auto (pass band)", "Manual", "Full span"])
+        self.wfc_mode.setToolTip("Waterfall color scale while the band-pass is on.\n"
+                                 "Auto: follows the noise floor and peak inside the pass band.\n"
+                                 "Manual: the limits below.\n"
+                                 "Full span: same scale as without the band-pass.")
+        self.wfc_min, self.wfc_max = QtWidgets.QDoubleSpinBox(), QtWidgets.QDoubleSpinBox()
+        for w, val in ((self.wfc_min, -90.0), (self.wfc_max, -30.0)):
+            w.setRange(-200.0, 50.0)
+            w.setDecimals(1)
+            w.setSuffix(" dBFS")
+            w.setKeyboardTracking(False)
+            w.setValue(val)
+        self.wfc_fit = QtWidgets.QPushButton("Fit colors to pass band")
+        self.wfc_fit.setToolTip("Set the limits from the current signal once and hold them (Manual).")
+        self.wfc_band = None             # tracked (low, high) inside the pass band
         self.avg = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         self.avg.setRange(0, 95)
         self.avg.setValue(70)
@@ -786,6 +857,10 @@ class Viewer(QtWidgets.QMainWindow):
         form.addRow(self.bpf_on)
         form.addRow("  Offset", self.bpf_off)
         form.addRow("  Width", self.bpf_bw)
+        form.addRow("  Colors", self.wfc_mode)
+        form.addRow("  Color min", self.wfc_min)
+        form.addRow("  Color max", self.wfc_max)
+        form.addRow(self.wfc_fit)
         form.addRow("Smoothing", self.avg)
         form.addRow(self.hold)
         form.addRow(reset)
@@ -852,6 +927,10 @@ class Viewer(QtWidgets.QMainWindow):
         self.bpf_bw.valueChanged.connect(lambda _: self.bpf_changed())
         self.freq.valueChanged.connect(lambda _: self.bpf_show())
         self.bpf_region.sigRegionChangeFinished.connect(self.bpf_dragged)
+        self.wfc_mode.currentIndexChanged.connect(lambda _: self.wfc_changed())
+        self.wfc_min.valueChanged.connect(lambda _: self.wfc_edited(self.wfc_min))
+        self.wfc_max.valueChanged.connect(lambda _: self.wfc_edited(self.wfc_max))
+        self.wfc_fit.clicked.connect(self.wfc_fit_now)
         self.bpf_show()
 
         self.timer = QtCore.QTimer(self)
@@ -932,7 +1011,23 @@ class Viewer(QtWidgets.QMainWindow):
         v.addLayout(g)
         self.pdw_info = QtWidgets.QLabel()
         self.pdw_info.setWordWrap(True)
-        v.addWidget(self.pdw_info)
+        self.pdw_follow = True
+        self.pdw_sync = QtWidgets.QPushButton("Sync time")
+        self.pdw_sync.setToolTip("Return the RF/TOA plot to live time. Dragging or zooming its\n"
+                                 "time axis stops following, to look back at older pulses.")
+        self.pdw_sync.setEnabled(False)
+        self.pdw_sync.clicked.connect(lambda: self.pdw_set_follow(True))
+        self.pdw_band = QtWidgets.QPushButton("Sync to passband")
+        self.pdw_band.setCheckable(True)
+        self.pdw_band.setToolTip("Pressed: the RF axis of the RF/TOA plot shows the pass band and\n"
+                                 "follows it. Released, or band-pass off: same range as the spectrum.")
+        self.pdw_band.setEnabled(False)
+        self.pdw_band.toggled.connect(self.pdw_sync_rf)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.pdw_info, 1)
+        row.addWidget(self.pdw_band)
+        row.addWidget(self.pdw_sync)
+        v.addLayout(row)
 
         self.pdw_plot = pg.PlotWidget()
         self.pdw_plot.setLabel("bottom", "TOA", units="s")
@@ -940,6 +1035,10 @@ class Viewer(QtWidgets.QMainWindow):
         self.pdw_plot.showGrid(x=True, y=True, alpha=0.3)
         self.pdw_scatter = pg.ScatterPlotItem(size=4, pen=None)
         self.pdw_plot.addItem(self.pdw_scatter)
+        self.pdw_plot.hideButtons()
+        self.pdw_plot.setMouseEnabled(x=True, y=False)
+        self.pdw_plot.getViewBox().sigRangeChangedManually.connect(lambda _: self.pdw_set_follow(False))
+        self.spec.getViewBox().sigXRangeChanged.connect(self.pdw_sync_rf)
         cmap = pg.colormap.get("viridis")
         self.pdw_brushes = [pg.mkBrush(cmap.map(x / 63.0, mode="qcolor")) for x in range(64)]
         v.addWidget(self.pdw_plot, 2)
@@ -973,10 +1072,27 @@ class Viewer(QtWidgets.QMainWindow):
                 f.write(pdw.CSV_HEADER + "\n")
                 f.write(pdw.csv_lines(self.pdw_all))
 
+    # RF/TOA plot axes: RF as the spectrum or the pass band, TOA live until dragged
+    def pdw_sync_rf(self, *_):
+        bp = self.bpf_value()
+        self.pdw_band.setEnabled(bp is not None)
+        if bp and self.pdw_band.isChecked():
+            fc = self.freq.value() * 1e6 + bp[0]
+            self.pdw_plot.setYRange(fc - bp[1] / 2, fc + bp[1] / 2, padding=0.02)
+        else:
+            self.pdw_plot.setYRange(*self.spec.getViewBox().viewRange()[0], padding=0)
+
+    def pdw_set_follow(self, on):
+        self.pdw_follow = on
+        self.pdw_sync.setEnabled(not on)
+
     def pdw_tick(self):
         new, st = self.pdw_worker.take()
         if len(new):
-            self.pdw_all = np.concatenate((self.pdw_all, new))[-PDW_KEEP:]
+            self.pdw_all = np.concatenate((self.pdw_all, new))
+            cut = max(0, len(self.pdw_all) - PDW_KEEP)
+            self.pdw_all = self.pdw_all[cut:]
+            self.pdw_first += cut
         c = self.acq.cfg if self.acq else self.config()
         now = time.time()
         t0, n0, _ = self.pdw_rate
@@ -997,23 +1113,38 @@ class Viewer(QtWidgets.QMainWindow):
             f"{rate:,.0f} pulses/s, {st['pulses']:,} total, {st['open']} open, "
             f"load {100 * st['load']:.0f}%{warn}")
         fl = st["floor"]
-        h = 4 if c["oversample"] else 2
-        if self.pdw_show_thr.isChecked() and fl is not None and len(fl) == c["n"] - h:
-            n = c["n"]
-            f = c["freq"] + (np.arange(h, n) - n / 2) * binw
+        if self.pdw_show_thr.isChecked() and fl is not None and st["floor_n"] == c["n"]:
+            f = c["freq"] + (st["floor_bin"] + np.arange(len(fl)) - c["n"] / 2) * binw
             self.thr_curve.setData(f, fl + self.pdw_thr.value())
         else:
             self.thr_curve.setData([], [])
         a = self.pdw_all
+        self.pdw_sync_rf()
+        if self.pdw_follow:
+            # the last PDW_PLOT_SPAN seconds, or less while there are no older
+            # pulses (just started, cleared, or beyond PDW_KEEP), at least 1 s
+            t1 = max(st["toa"], float(a["toa"].max()) if len(a) else 0.0)
+            t0 = max(t1 - PDW_PLOT_SPAN, float(a["toa"].min()) if len(a) else 0.0)
+            self.pdw_plot.setXRange(min(t0, t1 - 1.0), t1, padding=0)
         if len(a) == 0:
             return
-        # RF / TOA plot, coloured by PA, CW as squares
-        sel = a[a["toa"] >= a["toa"].max() - PDW_PLOT_SPAN][-5000:]
-        lo, hi = float(np.percentile(sel["pa"], 5)), float(sel["pa"].max())
-        ci = np.clip((sel["pa"] - lo) / max(hi - lo, 1.0) * 63, 0, 63).astype(int)
-        sym = np.where(sel["flags"] & pdw.FLAG_CW, "s", "o")
-        self.pdw_scatter.setData(x=sel["toa"], y=sel["rf"], brush=[self.pdw_brushes[k] for k in ci],
-                                 symbol=list(sym))
+        # RF / TOA plot over the visible time, coloured by PA, CW as squares
+        t0, t1 = self.pdw_plot.getViewBox().viewRange()[0]
+        vis = np.flatnonzero((a["toa"] >= t0) & (a["toa"] <= t1))
+        if len(vis) > PDW_PLOT_POINTS:
+            # draw every 2^k-th pulse, over the whole visible time; picked by
+            # running number so the same ones stay on screen as it scrolls
+            k = 2 ** int(np.ceil(np.log2(len(vis) / PDW_PLOT_POINTS)))
+            vis = vis[(vis + self.pdw_first) % k == 0]
+        sel = a[vis]
+        if len(sel):
+            lo, hi = float(np.percentile(sel["pa"], 5)), float(sel["pa"].max())
+            ci = np.clip((sel["pa"] - lo) / max(hi - lo, 1.0) * 63, 0, 63).astype(int)
+            sym = np.where(sel["flags"] & pdw.FLAG_CW, "s", "o")
+            self.pdw_scatter.setData(x=sel["toa"], y=sel["rf"],
+                                     brush=[self.pdw_brushes[k] for k in ci], symbol=list(sym))
+        else:
+            self.pdw_scatter.clear()
         # newest PDWs first
         rows = []
         for p in a[-PDW_TABLE_ROWS:][::-1]:
@@ -1111,6 +1242,74 @@ class Viewer(QtWidgets.QMainWindow):
             self._bpf_sync = True
             self.bpf_region.setRegion((fc - bp[1] / 2, fc + bp[1] / 2))
             self._bpf_sync = False
+        self.wfc_changed()
+        self.pdw_sync_rf()
+
+    # ---- waterfall colours inside the pass band
+    def wfc_changed(self):
+        """Enable the colour controls that apply, and repaint with them."""
+        on = self.bpf_on.isChecked()
+        manual = self.wfc_mode.currentIndex() == WFC_MANUAL
+        self.wfc_mode.setEnabled(on)
+        self.wfc_fit.setEnabled(on and self.wfc_band is not None)
+        for w in (self.wfc_min, self.wfc_max):
+            w.setEnabled(on and manual)
+        self.wfc_paint()
+
+    def wfc_set(self, lo, hi):
+        for w, v in ((self.wfc_min, lo), (self.wfc_max, hi)):
+            w.blockSignals(True)
+            w.setValue(v)
+            w.blockSignals(False)
+
+    def wfc_edited(self, w):
+        # keep max above min: the limit being edited pushes the other one
+        lo, hi = self.wfc_min.value(), self.wfc_max.value()
+        if hi < lo + 1.0:
+            self.wfc_set(*((lo, lo + 1.0) if w is self.wfc_min else (hi - 1.0, hi)))
+        self.wfc_paint()
+
+    def wfc_fit_now(self):
+        if self.wfc_band:
+            self.wfc_set(*self.wfc_auto())
+            self.wfc_mode.setCurrentIndex(WFC_MANUAL)
+            self.wfc_paint()
+
+    def wfc_auto(self):
+        lo, hi = self.wfc_band
+        return lo, max(hi, lo + WFC_MIN_SPAN)
+
+    def wfc_track(self, row, c, active):
+        """Follow the pass band levels: smoothed floor, fast-attack peak."""
+        had = self.wfc_band is not None
+        lv = None
+        if active:
+            off, bw = c["bpf"]
+            lv = band_levels(row, c["n"], 4 if c["oversample"] else 2, off / c["rate"], bw / c["rate"])
+        if lv is None:
+            self.wfc_band = None
+        elif not had:
+            self.wfc_band = lv
+        else:
+            lo, hi = self.wfc_band
+            self.wfc_band = (0.9 * lo + 0.1 * lv[0], max(lv[1], 0.97 * hi + 0.03 * lv[1]))
+        if had != (self.wfc_band is not None):
+            self.wfc_fit.setEnabled(self.bpf_on.isChecked() and not had)
+
+    def wfc_levels(self):
+        """Colour limits (dBFS) for the waterfall."""
+        mode = self.wfc_mode.currentIndex()
+        if self.bpf_on.isChecked():
+            if mode == WFC_AUTO and self.wfc_band:
+                self.wfc_set(*self.wfc_auto())       # show the limits in use
+                return self.wfc_auto()
+            if mode == WFC_MANUAL:
+                return self.wfc_min.value(), self.wfc_max.value()
+        return self.wf_lo, self.wf_lo + 60
+
+    def wfc_paint(self):
+        if self.wf is not None:
+            self.wfimg.setLevels(self.wfc_levels())
 
     def bpf_changed(self):
         self.bpf_show()
@@ -1249,8 +1448,9 @@ class Viewer(QtWidgets.QMainWindow):
         self.wf[self.wf_idx] = row
         self.wf_idx = (self.wf_idx + 1) % WATERFALL_ROWS
         self.wf_lo = 0.95 * self.wf_lo + 0.05 * float(np.percentile(row, 5))
+        self.wfc_track(row, c, bool(c.get("bpf")) and st.get("bpf", "").endswith("wide"))
         img = np.concatenate((self.wf[self.wf_idx:], self.wf[:self.wf_idx]))  # newest on top
-        self.wfimg.setImage(img, levels=(self.wf_lo, self.wf_lo + 60), autoLevels=False)
+        self.wfimg.setImage(img, levels=self.wfc_levels(), autoLevels=False)
         self.wfimg.setRect(QtCore.QRectF(f[0], 0, f[-1] - f[0], WATERFALL_ROWS))
 
     def closeEvent(self, ev):
