@@ -8,7 +8,8 @@
 --              differences, which are multiplied by W_{2D}^c and output.
 --     c >= D : butterfly with a = delayed x[n], b = x[n+D]:
 --              a+b is output now, a-b is written into the delay.
---   Output width = input width + 1 (no scaling).
+--   Output width = input width + 1 (no scaling). Input width is
+--   stage_in_w(S) + WOFF.
 --   bypass = '1' passes data through (used for runtime FFT size reduction:
 --   the first m stages are bypassed to get a 2^(LOG2N_MAX-m) transform).
 --   Latency: D + 5 enables (data), sync/vld aligned with data.
@@ -27,7 +28,8 @@ entity fft_r2sdf_stage is
     generic (
         NCH       : positive := 2;
         LOG2N_MAX : positive := 12;
-        S         : natural  := 0
+        S         : natural  := 0;
+        WOFF      : natural  := 0        -- extra datapath bits (channelizer lanes)
     );
     port (
         clock    : in  std_logic;
@@ -37,11 +39,11 @@ entity fft_r2sdf_stage is
 
         sync_in  : in  std_logic;
         vld_in   : in  std_logic;
-        din      : in  std_logic_vector(NCH*2*stage_in_w(S)-1 downto 0);
+        din      : in  std_logic_vector(NCH*2*(stage_in_w(S)+WOFF)-1 downto 0);
 
         sync_out : out std_logic;
         vld_out  : out std_logic;
-        dout     : out std_logic_vector(NCH*2*(stage_in_w(S)+1)-1 downto 0)
+        dout     : out std_logic_vector(NCH*2*(stage_in_w(S)+WOFF+1)-1 downto 0)
     );
 end entity;
 
@@ -49,7 +51,7 @@ architecture arch of fft_r2sdf_stage is
 
     constant LD : natural := LOG2N_MAX - 1 - S;     -- log2(D)
     constant D  : natural := 2**LD;
-    constant WI : natural := stage_in_w(S);
+    constant WI : natural := stage_in_w(S) + WOFF;
     constant WO : natural := WI + 1;
     constant PW : natural := WO + COEF_W;           -- product width
 

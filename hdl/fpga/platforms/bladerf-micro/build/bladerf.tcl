@@ -127,6 +127,9 @@ make_revision wlan
 # Create the fft (hosted + on-FPGA FFT, RX_MUX_FFT)
 make_revision fft
 
+# Create the channelizer (hosted + polyphase channelizer, RX_MUX_CHANNELIZER)
+make_revision channelizer
+
 
 # Projects created!
 puts "${PROJECT_NAME} projects created!"
