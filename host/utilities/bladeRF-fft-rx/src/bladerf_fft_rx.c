@@ -60,6 +60,7 @@ struct parser {
     uint16_t seq;
     double *acc;         /* accumulated power per output position */
     long frames, bad;
+    int midstream;       /* started mid-frame: ignore bad headers before the first frame */
 };
 
 /* Feed one complex word; returns 1 when a frame was completed */
@@ -88,7 +89,10 @@ static int parse_word(struct parser *p, int i, int q, int *w, int nw)
                      && (q2 >> 5) == 0x5;
                 log2n = i2 >> 4; p->exp = q2 & 0x1F; p->seq = s0 | (s1 << 8);
             }
-            if (!ok || (1 << log2n) != p->n) { p->bad++; p->pos = -1; }
+            if (!ok || (1 << log2n) != p->n) {
+                if (p->frames > 0 || !p->midstream) p->bad++;
+                p->pos = -1;
+            }
         }
         return 0;
     }
@@ -225,7 +229,10 @@ int main(int argc, char **argv)
     if (pair) gpio |= GPIO_FFT_WB;
     CHECK(bladerf_config_gpio_write(dev, gpio));
 
-    /* Band-pass: offset/bw normalised to the FFT input rate (as the bin
+    CHECK(bladerf_enable_module(dev, BLADERF_RX, true));
+
+    /* Band-pass, after the RX enable: that pulses the FPGA reset, which clears
+     * the band-pass enable. Offset/bw normalised to the FFT input rate (as the bin
      * frequencies below). Without -b, bypass it if present. */
     int bs = bpf_setup(dev, bp_off / rate, bp_bw / rate);
     CHECK(bs);
@@ -236,8 +243,6 @@ int main(int argc, char **argv)
     if (bp_bw > 0)
         fprintf(stderr, "band-pass: %.0f Hz +/- %.0f Hz\n", (double)freq + bp_off, bp_bw / 2);
 
-    CHECK(bladerf_enable_module(dev, BLADERF_RX, true));
-
     struct parser ps[2];
     int hw[2][8];
     int nstreams = pair ? 1 : nch;
@@ -245,10 +250,17 @@ int main(int argc, char **argv)
         memset(&ps[k], 0, sizeof ps[k]);
         ps[k].n = n; ps[k].eight = over; ps[k].hdr_words = over ? 4 : 2; ps[k].pos = -1;
         ps[k].acc = calloc(n, sizeof(double));
+        ps[k].midstream = bp_bw > 0;
     }
 
     const unsigned BUF = 32768;
     void *buf = malloc(BUF * 4);
+    /* Drop what was queued before the band-pass was switched on; the parser
+     * then starts mid-frame, so the hunt for the first header is not counted
+     * as bad headers (below). */
+    if (bp_bw > 0)
+        for (int b = 0; b < 64; b++)
+            CHECK(bladerf_sync_rx(dev, buf, BUF, NULL, 5000));
     while (ps[0].frames < (long)avg) {
         CHECK(bladerf_sync_rx(dev, buf, BUF, NULL, 5000));
         for (unsigned s = 0; s < BUF; s++) {
