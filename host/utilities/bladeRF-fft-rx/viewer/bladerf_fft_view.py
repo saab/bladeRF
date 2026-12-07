@@ -371,8 +371,10 @@ class Acquisition(threading.Thread):
             check(lib.bladerf_sync_config(dev, RX_X2 if c["nch"] == 2 else RX_X1, fmt,
                                           256, 65536, 32, 3500), "sync_config")
             self._gpio_fft(dev)
-            self._bpf(dev)
             check(lib.bladerf_enable_module(dev, RX(0), True), "enable RX")
+            # after the enable: it pulses the FPGA reset, which clears the
+            # band-pass enable
+            self._bpf(dev)
 
             # sync_rx counts samples across all channels (interleaved per sample)
             nsamp = 262144

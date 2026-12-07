@@ -48,7 +48,8 @@ core clock.
 | 0x400 + 4*m      | RW     | shadow tap pair m = 0..31: [31:16] gi, [15:0] gr, Q15; gi[0] is ignored |
 
 A commit or an enable change restarts the FFT core (one partial frame, as for
-any config change). Check config_gpio readback bit 6 **before** any wishbone
+any config change). `bladerf_enable_module(RX, true)` pulses the FPGA reset,
+which clears the enable bit: set up the filter **after** enabling RX. Check config_gpio readback bit 6 **before** any wishbone
 access: on a bitstream without these registers the bridge never acknowledges
 and the Nios stalls until the FPGA is reloaded.
 
@@ -101,6 +102,44 @@ the stock sample FIFO.
   in `check-cdc` the taps go through `fft_bpf_regs` over wishbone.
   `make check-bpf` compares `fft_bpf` bit for bit with the model (irregular
   clock enable, saturation).
-- On hardware (xA9): 0 bad headers across all modes, including 100,000
-  consecutive 4096-point frames at 122.88 MSPS. Spectra match a host FFT of
-  raw samples captured through the stock path.
+
+### Hardware results (xA9, build `fftxA9-2026-11-27_13.11.51`)
+
+Bitstream: `hdl/quartus/fftxA9-2026-11-27_13.11.51/fftxA9.rbf`
+(md5 `4aa267ac19cd8d56b366a5be232b538f`), load with `bladeRF-cli -l`.
+Run on 2026-12-07 with `bladeRF-fft-rx -f 98000000` on live RF (FM band).
+
+- **Timing**: closed on all clocks (worst hold slack +0.027 ns, `fft_clock`).
+- **Resources**: 228 DSP blocks, 458 M10K, 17.1k ALM.
+
+| Mode (4096 points, window, unless noted)  | MSPS   | Frames    | Bad headers |
+|-------------------------------------------|--------|-----------|-------------|
+| single                                    | 30.72  | 20,000    | 0           |
+| single, 1024 points                       | 30.72  | 20,000    | 0           |
+| single, 64 points, rectangular            | 30.72  | 50,176    | 0           |
+| single, 1024 points, `-d 2`               | 30.72  | 5,024     | 0           |
+| 2x2 (`-m`)                                | 30.72  | 2x 10,000 | 0           |
+| pair (`-p`)                               | 2x 30.72 | 20,000  | 0           |
+| pair, `-d 1`                              | 2x 61.44 | 20,000  | 0           |
+| pair, no decimation                       | 2x 61.44 | 20,001  | 631 (overrun) |
+| OVERSAMPLE (`-o`)                         | 122.88 | 100,000   | 0           |
+
+Pair mode at 61.44 MSPS without decimation produces about 490 MB/s, more than
+USB 3.0 carries, so samples are dropped; use `-d 1` or higher.
+
+Band-pass, mean power per bin (dBFS) with the filter off and on. The
+out-of-band level with the filter on is the noise floor of the FFT path, so
+the drop is a lower bound of the rejection. 0 bad headers in every run.
+
+| Mode, `-b`                         | In band off / on | Out of band off / on | Drop    |
+|------------------------------------|------------------|----------------------|---------|
+| single 30.72, `5e6:4e6`            | -69.7 / -70.2    | -68.6 / -106.0       | 37.4 dB |
+| single 30.72, `-6e6:4e6`           | -67.4 / -67.7    | -68.5 / -106.0       | 37.5 dB |
+| 2x2 30.72, `5e6:4e6`, RX1          | -70.0 / -69.9    | -69.1 / -106.0       | 36.9 dB |
+| 2x2 30.72, `5e6:4e6`, RX2          | -87.2 / -87.1    | -77.2 / -106.5       | 29.3 dB |
+| pair 2x 30.72, `10e6:8e6`          | -67.3 / -67.6    | -66.0 / -105.9       | 39.9 dB |
+| pair 2x 61.44 `-d 1`, `10e6:8e6`   | -76.9 / -77.2    | -66.6 / -106.1       | 39.5 dB |
+| OVERSAMPLE 122.88, `20e6:20e6`     | -75.3 / -75.4    | -60.4 / -105.2       | 44.9 dB |
+
+An earlier build without the band-pass was also compared with a host FFT of
+raw samples captured through the stock path; the spectra matched.
