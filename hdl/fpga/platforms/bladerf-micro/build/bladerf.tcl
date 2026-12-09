@@ -130,6 +130,12 @@ make_revision fft
 # Create the channelizer (hosted + polyphase channelizer, RX_MUX_CHANNELIZER)
 make_revision channelizer
 
+# Create the scan (hosted + autonomous RX LO hopper, rx_hop)
+make_revision scan
+
+# Create the scanfft (fft + rx_hop: LO hopper gating the on-FPGA FFT, xA9 only)
+make_revision scanfft
+
 
 # Projects created!
 puts "${PROJECT_NAME} projects created!"

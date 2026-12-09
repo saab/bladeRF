@@ -41,9 +41,13 @@ ip-generate \
     --component-param=gui_duty_cycle0="50%" \
 
 
-# FFT core PLL (fft revision only): 38.4 MHz * 26 / 8 = 124.8 MHz, above the
-# 122.88 MSPS peak FFT input rate. See fft_rx_cdc.vhd.
-if [ "${rev}" == "fft" ]; then
+# FFT core PLL (fft and scanfft revisions): 38.4 MHz * 26 / 8 = 124.8 MHz,
+# above the 122.88 MSPS peak FFT input rate. See fft_rx_cdc.vhd.
+if [ "${rev}" == "scanfft" ] && [ "${size}" != "A9" ]; then
+    echo "Error: the scanfft revision targets the xA9 only (got ${size})" >&2
+    exit 1
+fi
+if [ "${rev}" == "fft" ] || [ "${rev}" == "scanfft" ]; then
 echo "Build FFT PLL"
 ip-generate \
     --output-directory="fft_pll" \
