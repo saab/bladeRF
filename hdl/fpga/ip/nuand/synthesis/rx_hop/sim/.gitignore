@@ -1,0 +1,7 @@
+*.cf
+*.o
+tb_rx_hop
+tb_scanfft
+out*.txt
+*.ghw
+*.vcd

@@ -45,6 +45,9 @@ entity fft_rx_cdc is
         cfg         : in  std_logic_vector(5 downto 0);
         eight_bit   : in  std_logic := '0';
         wb_pair     : in  std_logic := '0';
+        -- header word1.I[15:12]; may only change while enable = '0' (it is
+        -- synchronized per bit, and the core restarts on enable)
+        hdr_tag     : in  std_logic_vector(3 downto 0) := HDR_NIBBLE;
         in_streams  : in  sample_streams_t(0 to NUM_STREAMS-1);
         out_streams : out sample_streams_t(0 to NUM_STREAMS-1) := (others => ZERO_SAMPLE);
 
@@ -84,6 +87,7 @@ architecture arch of fft_rx_cdc is
     signal c_eight    : std_logic;
     signal c_wb       : std_logic;
     signal c_cfg      : std_logic_vector(5 downto 0);
+    signal c_tag      : std_logic_vector(3 downto 0);
     signal in_rreq    : std_logic;
     signal in_rreq_d  : std_logic := '0';
     signal in_rdata   : std_logic_vector(IW-1 downto 0);
@@ -167,6 +171,12 @@ begin
             port map ( reset => '0', clock => core_clock, async => cfg(i), sync => c_cfg(i) );
     end generate;
 
+    gen_sync_tag : for i in hdr_tag'range generate
+        U_sync_tag : entity work.synchronizer
+            generic map ( RESET_LEVEL => '0' )
+            port map ( reset => '0', clock => core_clock, async => hdr_tag(i), sync => c_tag(i) );
+    end generate;
+
     -- Read the input FIFO: every clock in lockstep, every other clock in
     -- pair mode (fft_rx uses the following clock for the second slot).
     in_rreq <= (not in_rempty) and (not c_wb or not in_rreq_d);
@@ -196,6 +206,7 @@ begin
             cfg         => c_cfg,
             eight_bit   => c_eight,
             wb_pair     => c_wb,
+            hdr_tag     => c_tag,
             bpf_en      => bpf_en,
             bpf_coef    => bpf_coef,
             bpf_commit  => bpf_commit,
