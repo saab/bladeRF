@@ -44,6 +44,7 @@ entity fft_rx is
         cfg         : in  std_logic_vector(5 downto 0);
         eight_bit   : in  std_logic := '0';          -- fifo_writer 8-bit mode
         wb_pair     : in  std_logic := '0';          -- slots 0/1 = one channel
+        hdr_tag     : in  std_logic_vector(3 downto 0) := HDR_NIBBLE;  -- header word1.I[15:12]
 
         bpf_en      : in  std_logic := '0';
         bpf_coef    : in  std_logic_vector(32*(BPF_HALF+1)-1 downto 0) := (others => '0');
@@ -308,6 +309,7 @@ begin
             win_en   => win_en,
             decim    => decim,
             fmt8     => fmt8_r,
+            hdr_tag  => hdr_tag,
             sync_in  => ri_sync,
             vld_in   => ri_vld,
             din      => ri_data,

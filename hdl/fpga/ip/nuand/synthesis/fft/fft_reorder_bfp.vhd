@@ -12,6 +12,8 @@
 --               Words j = 0 and 1 are replaced by the header:
 --                 word0.I = x"F00F"                 word0.Q = frame sequence
 --                 word1.I = A | log2N | win | decim | e (4|4|1|2|5 bits)
+--                 (A = hdr_tag, HDR_NIBBLE x"A" unless a user sets it,
+--                 e.g. the scanfft revision's run tag)
 --                 word1.Q = not (word0.Q xor word1.I)
 --   fmt8 = '1' (bladeRF 8-bit / SC8_Q7 mode): the mantissa is 8 bits, placed in
 --   bits 11..4 so fifo_writer's 8-bit packer transmits it unchanged, and the
@@ -41,6 +43,7 @@ entity fft_reorder_bfp is
         win_en   : in  std_logic;
         decim    : in  unsigned(1 downto 0);  -- keep 1 of 4^decim frames
         fmt8     : in  std_logic;             -- '1': 8-bit output for SC8_Q7
+        hdr_tag  : in  std_logic_vector(3 downto 0) := HDR_NIBBLE;  -- 16-bit header nibble
 
         sync_in  : in  std_logic;
         vld_in   : in  std_logic;
@@ -411,7 +414,7 @@ begin
                 o_sync <= '0';
             elsif ce = '1' then
                 for ch in 0 to NCH-1 loop
-                    h1 := HDR_NIBBLE & std_logic_vector(r2_log2n) & win_en
+                    h1 := hdr_tag & std_logic_vector(r2_log2n) & win_en
                           & std_logic_vector(decim) & std_logic_vector(r2_exp(ch));
                     -- 8-bit header bytes
                     i2 := std_logic_vector(r2_log2n) & win_en & std_logic_vector(decim) & '1';
