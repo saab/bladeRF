@@ -51,7 +51,7 @@ from bladerf_scan_view import (  # noqa: E402  shared with the host-FFT scan vie
     BladeRFError, CH_RX0, GAIN_MGC, HOP_MAX, PROFILE_CACHE, R_BUSYMAX, R_CTRL, R_DWELL, R_HOPS,
     R_LAST, R_MISSED, R_POLLS, R_START_HI, R_START_LO, R_TABLE, RXFIR_BYPASS, RXFIR_DEC1, Radio, check,
     fix_alc, hop_freqs, lib, INFO_DELTA, INFO_PE, CTRL_DELTA, CTRL_PE, skip_masks, write_table,
-    SpurUI, hide_clock_spurs)
+    SpurUI, hide_clock_spurs, hop_grid)
 
 try:
     from PyQt6 import QtCore, QtWidgets
@@ -513,6 +513,13 @@ class Viewer(SpurUI, QtWidgets.QMainWindow):
         self.step = spin(1, 61.44, step / 1e6, " MHz", 2)
         self.step.setToolTip("Hop spacing. Each hop shows its own step around its LO.\n"
                              "Up to 8 hops use the fast preload mode.")
+        self.align = QtWidgets.QCheckBox("Align bins to clock spurs")
+        self.align.setChecked(True)
+        self.align.setToolTip("Hop centres on multiples of rate/64 and the step rounded up (by less\n"
+                              "than 1 MHz, same number of hops): every multiple of the 38.4 MHz\n"
+                              "reference then falls exactly on an FFT bin centre. Each clock spur\n"
+                              "reads the same in every hop and run; without the window it is one\n"
+                              "bin wide, so Hide clock spurs blanks only that bin.")
         self.rate = QtWidgets.QComboBox()
         for r in RATES:
             self.rate.addItem(f"{r / 1e6:g} MSPS", r)
@@ -574,7 +581,7 @@ class Viewer(SpurUI, QtWidgets.QMainWindow):
         self.start_btn.clicked.connect(self.toggle)
 
         for label, w in (("Preset", self.preset), (None, self.preset_info), ("Start", self.fa),
-                         ("Stop", self.fb), ("Hop step", self.step), ("Sample rate", self.rate),
+                         ("Stop", self.fb), ("Hop step", self.step), (None, self.align), ("Sample rate", self.rate),
                          ("Timing", self.fast), ("Dwell", self.dwell), ("Settling", self.settle),
                          ("RX gain", self.gain),
                          ("FFT size", self.size), ("Window", self.window), ("FFTs per hop", self.frames),
@@ -624,7 +631,8 @@ class Viewer(SpurUI, QtWidgets.QMainWindow):
 
         self.preset.currentIndexChanged.connect(lambda _: self.apply_preset())
         for sig in (self.fa.valueChanged, self.fb.valueChanged, self.step.valueChanged,
-                    self.rate.currentIndexChanged, self.dwell.valueChanged, self.settle.valueChanged):
+                    self.rate.currentIndexChanged, self.dwell.valueChanged, self.settle.valueChanged,
+                    self.align.toggled):
             sig.connect(self._to_custom)
             sig.connect(self.restart_if_running)
         self.fast.toggled.connect(self.dwell.setDisabled)
@@ -656,7 +664,8 @@ class Viewer(SpurUI, QtWidgets.QMainWindow):
             return None, "Stop must be above start."
         if step > rate * (1 - 4.0 / nfft):
             return None, "The hop step must stay below the sample rate (the frame header takes the edge bins)."
-        freqs = hop_freqs(fa, fb, step)
+        # max_step: the frame header's edge bins at the smallest FFT size
+        freqs, step = hop_grid(fa, fb, step, rate, self.align.isChecked(), max_step=rate * (1 - 4.0 / 64))
         if not 2 <= len(freqs) <= HOP_MAX:
             return None, f"{len(freqs)} hops: must be 2 to {HOP_MAX}. Change the range or step."
         settle = int(self.settle.value() * 1e-6 * rate)
@@ -693,7 +702,7 @@ class Viewer(SpurUI, QtWidgets.QMainWindow):
         if c["auto"]:
             mode += f", dwell per hop (about {sweep / n * 1e6:.1f} us)"
         self.info.setText(
-            f"{n} hops, {mode}. Sweep {'about ' if c['auto'] else ''}{sweep * 1e3:.3f} ms "
+            f"{n} hops of {c['step'] / 1e6:.2f} MHz, {mode}. Sweep {'about ' if c['auto'] else ''}{sweep * 1e3:.3f} ms "
             f"({1 / sweep:,.0f}/s). Each frequency is seen "
             f"{used * 1e6:.1f} us of every {sweep * 1e3:.3f} ms ({100 * used / sweep:.1f}%), "
             f"{c['frames']} FFT{'s' if c['frames'] > 1 else ''} of {c['nfft']} per hop on the FPGA, "
@@ -842,8 +851,8 @@ class Viewer(SpurUI, QtWidgets.QMainWindow):
         if self.hide_lo.isChecked():
             mean, peak = self._hide_lo(mean, proc.off), self._hide_lo(peak, proc.off)
         if self.hide_spurs.isChecked():
-            mean = hide_clock_spurs(mean, proc.freqs, proc.off)
-            peak = hide_clock_spurs(peak, proc.freqs, proc.off)
+            mean = hide_clock_spurs(mean, proc.freqs, proc.off, c.get("window", True))
+            peak = hide_clock_spurs(peak, proc.freqs, proc.off, c.get("window", True))
         f = proc.freq_axis
         mean, peak = mean.ravel(), peak.ravel()
         key = (f[0], f[-1], len(f))
