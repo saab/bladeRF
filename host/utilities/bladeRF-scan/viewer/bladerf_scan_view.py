@@ -75,6 +75,10 @@ HOP_MAX = 256
 R_ID, R_CTRL, R_LAST, R_DWELL, R_START_LO, R_START_HI = 0x000, 0x002, 0x003, 0x004, 0x005, 0x006
 R_POLLS, R_HOPS, R_MISSED, R_BUSYMAX, R_TABLE = 0x007, 0x008, 0x009, 0x00B, 0x800
 POLLS = 1
+R_INFO = 0x001
+# rx_hop features (INFO bits) and their CTRL enables, see rx_hop.vhd
+INFO_DELTA, INFO_PE = 1 << 18, 1 << 19
+CTRL_DELTA, CTRL_PE = 1 << 8, 1 << 9
 HOP_BUSY_US = 22 + 0.75 * POLLS    # hop sequence in the FPGA
 
 # fast lock profile registers, as ad9361_fastlock_store()
@@ -214,6 +218,28 @@ def fix_alc(prof):
             p[15] = up << 1 | (p[15] & 1)
 
 
+def skip_masks(prof):
+    """Delta loads: in normal mode (more than 8 entries) the hopper loads
+    entry e into the slot that last held entry e - 2 (hop order), so bytes
+    equal to that entry's need no write. Bit w set = byte w skipped. Call
+    after fix_alc()."""
+    n = len(prof)
+    if n <= 8:
+        return [0] * n
+    return [sum(1 << w for w in range(16) if prof[e][w] == prof[(e - 2) % n][w]) for e in range(n)]
+
+
+def write_table(radio, freqs, prof, port, masks=None):
+    """Hop table: profile words 0..3, port/SPDT word 4, skip mask word 5."""
+    for i, (p, r4) in enumerate(zip(prof, port)):
+        for w in range(4):
+            radio.wr(R_TABLE + 8 * i + w, p[4 * w] | p[4 * w + 1] << 8 | p[4 * w + 2] << 16 | p[4 * w + 3] << 24)
+        # RX1 only; low band (< 3 GHz) = 2, high band = 1, RX2 switch off
+        radio.wr(R_TABLE + 8 * i + 4, r4 | (2 if freqs[i] < 3e9 else 1) << 8)
+        if masks is not None:
+            radio.wr(R_TABLE + 8 * i + 5, masks[i])
+
+
 # ---------------------------------------------------------------------------
 # Acquisition: RX thread (stream into a pool of buffers) + this thread (hop
 # processing, live commands, hopper status, which also feeds its watchdog)
@@ -228,6 +254,7 @@ class Acquisition(threading.Thread):
         super().__init__(daemon=True)
         self.cfg = dict(cfg)
         self.fpga = fpga
+        self.ctrl = 1                  # hopper CTRL at run (+ delta loads if supported)
         self.cmds = queue.Queue()
         self.stop_evt = threading.Event()
         self.lock = threading.Lock()
@@ -316,11 +343,9 @@ class Acquisition(threading.Thread):
         check(lib.bladerf_set_gain(dev, CH_RX0, int(c["gain"])), "set_gain")
         fix_alc(prof)
         self._phase("loading hop table")
-        for i, (p, r4) in enumerate(zip(prof, port)):
-            for w in range(4):
-                radio.wr(R_TABLE + 8 * i + w, p[4 * w] | p[4 * w + 1] << 8 | p[4 * w + 2] << 16 | p[4 * w + 3] << 24)
-            # RX1 only; low band (< 3 GHz) = 2, high band = 1, RX2 switch off
-            radio.wr(R_TABLE + 8 * i + 4, r4 | (2 if freqs[i] < 3e9 else 1) << 8)
+        # delta loads (newer bitstreams): only the changed profile bytes
+        self.ctrl = 1 | (CTRL_DELTA if radio.rd(R_INFO) & INFO_DELTA and len(freqs) > 8 else 0)
+        write_table(radio, freqs, prof, port, skip_masks(prof) if self.ctrl & CTRL_DELTA else None)
         radio.wr(R_LAST, len(freqs) - 1)
         radio.wr(R_DWELL, c["dwell"])
         radio.wr(R_POLLS, POLLS)
@@ -355,7 +380,7 @@ class Acquisition(threading.Thread):
         start = radio.timestamp() + int(self.cfg["rate"]) // 10
         radio.wr(R_START_LO, start & 0xFFFFFFFF)
         radio.wr(R_START_HI, start >> 32)
-        radio.wr(R_CTRL, 1)
+        radio.wr(R_CTRL, self.ctrl)
         self.start_wall = time.time()
         return start
 
@@ -525,7 +550,170 @@ PRESETS = [
 ]
 
 
-class Viewer(QtWidgets.QMainWindow):
+CLOCK_HZ = 38.4e6           # the board's reference: its harmonics show as spurs
+SPUR_HIDE_BINS = 3          # bins each side of a clock harmonic replaced
+SPUR_CAL_S = 5.0            # averaging time of a spur map
+SPUR_DIR = os.path.join(os.path.expanduser("~"), ".cache", "bladerf-scan")
+
+
+def hide_clock_spurs(a, freqs, off, half=SPUR_HIDE_BINS):
+    """a: (n, k) dB per hop; fill the bins around every multiple of CLOCK_HZ
+    linearly from their neighbours (as the LO leakage)."""
+    a = a.copy()
+    k = a.shape[1]
+    step = off[1] - off[0]
+    for e, fe in enumerate(freqs):
+        lo_f, hi_f = fe + off[0], fe + off[-1]
+        for m in range(int(np.ceil(lo_f / CLOCK_HZ)), int(np.floor(hi_f / CLOCK_HZ)) + 1):
+            j = int(round((m * CLOCK_HZ - fe - off[0]) / step))
+            lo, hi = j - half - 1, j + half + 1
+            if lo < 0 and hi >= k:
+                continue
+            if lo < 0:
+                a[e, :hi] = a[e, hi]
+            elif hi >= k:
+                a[e, lo + 1:] = a[e, lo]
+            else:
+                w = np.linspace(0, 1, hi - lo + 1)[1:-1]
+                a[e, lo + 1:hi] = a[e, lo] * (1 - w) + a[e, hi] * w
+    return a
+
+
+class SpurMap:
+    """Spur power above the noise floor, per hop and bin, measured with the RX
+    input terminated (50 ohm). Valid for one range, rate, FFT size, window and
+    gain; stored in SPUR_DIR."""
+
+    def __init__(self, excess, floor):
+        self.excess, self.floor = excess, floor
+
+    @staticmethod
+    def key(c):
+        return (tuple(int(f) for f in c["freqs"]), int(c["rate"]), int(c["nfft"]),
+                int(c["gain"]), bool(c.get("window", True)))
+
+    @staticmethod
+    def path(key):
+        import hashlib
+        return os.path.join(SPUR_DIR, "spurmap_" + hashlib.sha1(repr(key).encode()).hexdigest()[:16] + ".npz")
+
+    @classmethod
+    def measure(cls, p):
+        """p: (n, k) linear mean power: keep what stands 3 dB or more above
+        the local floor (running median over 31 bins)."""
+        from scipy.ndimage import median_filter
+        floor = median_filter(p, size=(1, 31), mode="nearest")
+        excess = np.where(p > 2 * floor, p - floor, 0.0)
+        return cls(excess.astype(np.float32), floor.astype(np.float32))
+
+    def save(self, key):
+        os.makedirs(SPUR_DIR, exist_ok=True)
+        np.savez(self.path(key), excess=self.excess, floor=self.floor, key=np.array(repr(key)))
+
+    @classmethod
+    def load(cls, key):
+        try:
+            z = np.load(cls.path(key))
+        except OSError:
+            return None
+        if str(z["key"]) != repr(key):
+            return None
+        return cls(z["excess"], z["floor"])
+
+    def apply(self, p):
+        """Subtract the spur power; a bin keeps at least half the floor seen
+        at calibration (noise remains where only a spur was)."""
+        if p.shape != self.excess.shape:
+            return p
+        return np.where(self.excess > 0, np.maximum(p - self.excess, 0.5 * self.floor), p)
+
+    @property
+    def count(self):
+        return int(((self.excess > 0) & (np.roll(self.excess, 1, 1) == 0)).sum())
+
+
+class SpurUI:
+    """Spur options shared by the scan and scanfft viewers: hide the clock
+    harmonics, or subtract a measured spur map."""
+
+    def _spur_widgets(self):
+        self.hide_spurs = QtWidgets.QCheckBox("Hide clock spurs")
+        self.hide_spurs.setToolTip("Fill the bins at multiples of 38.4 MHz (the board's reference\n"
+                                   "clock, which leaks into the RX input) from their neighbours.\n"
+                                   "Cosmetic: a signal on such a bin is hidden too.")
+        self.sub_spurs = QtWidgets.QCheckBox("Subtract spur map")
+        self.sub_spurs.setToolTip("Subtract the spur power measured with the input terminated\n"
+                                  "(Measure spur map), so a signal on a spur shows as what is\n"
+                                  "above it. Needs a map for this range, rate, FFT size and gain.")
+        self.spur_btn = QtWidgets.QPushButton("Measure spur map...")
+        self.spur_btn.setToolTip("Average 5 s with the antenna replaced by a 50 ohm load and store\n"
+                                 "the spurs for the current range, rate, FFT size and gain.")
+        self.spur_btn.clicked.connect(self.measure_spurs)
+        self.spur_maps = {}
+        self.spur_cal = None
+        self.spur_note = ""
+
+    def _spur_map(self, c):
+        key = SpurMap.key(c)
+        if key not in self.spur_maps:
+            self.spur_maps[key] = SpurMap.load(key)
+        return self.spur_maps[key]
+
+    def measure_spurs(self):
+        r = QtWidgets.QMessageBox.question(
+            self, "Spur map",
+            "Replace the antenna with a 50 ohm load (or terminate the RX input), then press OK.\n\n"
+            f"The spectrum is averaged for {SPUR_CAL_S:.0f} s at the current range, sample rate, FFT "
+            "size and gain; a map is needed for each such setting.",
+            QtWidgets.QMessageBox.StandardButton.Ok | QtWidgets.QMessageBox.StandardButton.Cancel)
+        if r != QtWidgets.QMessageBox.StandardButton.Ok:
+            return
+        if not (self.acq and self.acq.is_alive()):
+            self.start()
+        self.spur_cal = dict(until=None, acc=None, cnt=None)
+
+    def _spurs(self, mean, peak, cnt, c):
+        """mean, peak: (n, k) linear power. Calibration and subtraction."""
+        cal = self.spur_cal
+        if cal is not None:
+            if cal["until"] is None:
+                cal["until"] = time.time() + SPUR_CAL_S        # from the first data of the scan
+            good = cnt > 0
+            w = np.where(good, cnt, 0)[:, None]
+            v = np.where(good[:, None], mean, 0.0) * w
+            cal["acc"] = v if cal["acc"] is None or cal["acc"].shape != v.shape else cal["acc"] + v
+            cal["cnt"] = w if cal["cnt"] is None or cal["cnt"].shape != w.shape else cal["cnt"] + w
+            left = cal["until"] - time.time()
+            self.spur_note = f"measuring spur map, {max(0.0, left):.0f} s"
+            if left <= 0:
+                self.spur_cal = None
+                if (cal["cnt"] == 0).any():
+                    self.spur_note = "spur map failed: not every hop had data"
+                else:
+                    m = SpurMap.measure(cal["acc"] / cal["cnt"])
+                    key = SpurMap.key(c)
+                    m.save(key)
+                    self.spur_maps[key] = m
+                    self.sub_spurs.setChecked(True)
+                    self.reset_peak()
+                    self.spur_note = ""
+                    QtWidgets.QMessageBox.information(
+                        self, "Spur map",
+                        f"Stored: {m.count} spurs above the noise floor. Reconnect the antenna.")
+            return mean, peak
+        if self.sub_spurs.isChecked():
+            m = self._spur_map(c)
+            if m is None:
+                self.spur_note = "no spur map for these settings"
+            else:
+                self.spur_note = f"spur map: {m.count} spurs subtracted"
+                mean, peak = m.apply(mean), m.apply(peak)
+        else:
+            self.spur_note = ""
+        return mean, peak
+
+
+class Viewer(SpurUI, QtWidgets.QMainWindow):
     def __init__(self, args):
         super().__init__()
         self.setWindowTitle("bladeRF wideband scan")
@@ -612,6 +800,7 @@ class Viewer(QtWidgets.QMainWindow):
         self.show_max.setToolTip("Strongest FFT frame of each bin since the last screen update.")
         self.hide_lo = QtWidgets.QCheckBox("Hide LO leakage")
         self.hide_lo.setChecked(True)
+        self._spur_widgets()
         self.hide_lo.setToolTip("Every hop has its LO/DC residue in its middle: fill those bins\n"
                                 "from their neighbours.")
         self.wf_src = QtWidgets.QComboBox()
@@ -651,12 +840,15 @@ class Viewer(QtWidgets.QMainWindow):
         form.addRow(self.hold)
         form.addRow(self.show_max)
         form.addRow(self.hide_lo)
+        form.addRow(self.hide_spurs)
+        form.addRow(self.sub_spurs)
         form.addRow("Waterfall", self.wf_src)
         form.addRow("  Colors", self.wfc_mode)
         form.addRow("  Color min", self.wfc_min)
         form.addRow("  Color max", self.wfc_max)
         form.addRow(reset)
         form.addRow(self.recal)
+        form.addRow(self.spur_btn)
         form.addRow(self.start_btn)
         self.info = QtWidgets.QLabel()
         self.info.setWordWrap(True)
@@ -859,7 +1051,8 @@ class Viewer(QtWidgets.QMainWindow):
             f"dropped {st['dropped']:,}{'</b>' if bad else ''} | hop sequence max "
             f"{st['busymax']:.1f} us | processing {100 * st['load']:.0f}%"
             f"{'  timeouts ' + str(st['timeouts']) if st['timeouts'] else ''}"
-            f"{' | ' + st['fpga_note'] if st['fpga_note'] else ''}")
+            f"{' | ' + st['fpga_note'] if st['fpga_note'] else ''}"
+            f"{' | ' + self.spur_note if self.spur_note else ''}")
 
     def _hide_lo(self, a, off):
         """a: (n, k) dB per hop; fill the bins around each hop's LO linearly."""
@@ -886,12 +1079,17 @@ class Viewer(QtWidgets.QMainWindow):
             return
         acc, mx, cnt, frames, ref, proc = p
         with np.errstate(divide="ignore", invalid="ignore"):
-            mean = 10 * np.log10(acc / (cnt[:, None] * frames) / ref + 1e-30)
-            peak = 10 * np.log10(mx / ref + 1e-30)
+            mean, peak = acc / (cnt[:, None] * frames) / ref, mx / ref
+            mean, peak = self._spurs(mean, peak, cnt, c)
+            mean = 10 * np.log10(mean + 1e-30)
+            peak = 10 * np.log10(peak + 1e-30)
         mean[cnt == 0] = np.nan
         peak[cnt == 0] = np.nan
         if self.hide_lo.isChecked():
             mean, peak = self._hide_lo(mean, proc.off), self._hide_lo(peak, proc.off)
+        if self.hide_spurs.isChecked():
+            mean = hide_clock_spurs(mean, proc.freqs, proc.off)
+            peak = hide_clock_spurs(peak, proc.freqs, proc.off)
         f = proc.freq_axis
         mean, peak = mean.ravel(), peak.ravel()
         key = (f[0], f[-1], len(f))
