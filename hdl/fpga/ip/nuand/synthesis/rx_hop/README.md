@@ -97,3 +97,53 @@ the board's 38.4 MHz spurs are on the same bins at the same levels.
 Seen on hardware: one 64k-word USB buffer can arrive a few buffers late,
 typically once at the start of a run. The viewer numbers frames from their
 signed sequence steps, so those frames still go to their own hops ("late").
+
+## Faster hopping: delta loads, per-hop timing (2026-12-10)
+
+Both are off unless the host sets them (CTRL[8], CTRL[9]); INFO bits 18 and 19
+say the bitstream has them (INFO = 0xF0100).
+
+- **Delta loads** (CTRL[8], normal mode only). A profile is 16 bytes and each
+  costs one 48-bit SPI transfer, about 1.24 us. Table word 5 is a skip mask:
+  bit i set means byte i equals the byte of the entry two places earlier, the
+  one the target fast lock slot still holds, so it is not written. Before the
+  first hop the hopper fully loads the last entry and entry 0, so every later
+  load can be a delta. Over 2-6 GHz in 50 MHz steps a hop changes 10 of 16
+  bytes (median, maximum 14): the hop sequence drops to ~15 us typical, 20.3
+  us worst (was 22.75).
+- **Per-hop dwell and settling** (CTRL[9]). Table words 6 and 7 hold each
+  entry's dwell and settling time in samples, in place of DWELL and SETTLE.
+  The host gives each hop its settling time plus the FFT window, or the time
+  the next load needs if that is longer, and extra settling where the LO
+  jumps far (the wrap back to the start of a wide range).
+- **Startup fix.** After a bitstream load the hop timer's registered zero
+  flag was still set when a run started, so the first tick fired a second hop
+  at once: one missed hop on the first run after every load, which shifted
+  that run's labels by one hop. Fixed; `sim/` checks that hops are at least a
+  dwell apart.
+
+`make check` in `sim/` covers both (delta byte counts, per-entry gate windows).
+
+### Hardware results (xA9, build `scanfftxA9-2026-12-10_09.28.59`)
+
+Timing closed on all clocks (worst setup +0.393 ns, hold +0.009 ns); 12.3k
+ALM, 466 M10K, 100 DSP. Viewer defaults: per-hop timing, 12 us settling, 10
+us more after the jump back to the start.
+
+| Scan (61.44 MSPS, 1 FFT per hop)   | Dwell per hop | Sweep    | Sweeps/s (was) | Missed | Gaps |
+|------------------------------------|---------------|----------|----------------|--------|------|
+| 2-6 GHz, 80 hops, N=1024           | 29.2-39.2 us  | 2.35 ms  | 418 (250)      | 0      | 0    |
+| 2-6 GHz, 80 hops, N=512            | 20.8-30.9 us  | 1.68 ms  | 581 (250)      | 0      | 0    |
+| 2-6 GHz, 80 hops, N=256            | 16.7-26.7 us  | 1.37 ms  | 702 (250)      | 0      | 0    |
+| 3.4-3.8 GHz, 8 hops (preload), N=512 | 20.8 us     | 167 us   | 5,800 (3,600)  | 0      | 0    |
+| 2.4-2.5 GHz, 2 hops (preload), N=256 | 16.7 us     | 33 us    | 28,000 (25,000)| 0      | 0    |
+
+Three runs right after loading the bitstream: 0 missed hops (was 1 on the first).
+
+Spectra, 2-6 GHz, N=512, runs interleaved in one session against the mean of
+three runs at 60 us dwell / 40 us settling: the board's clock spurs within
+0.19-0.36 dB (slow runs among themselves 0.06-0.10, 12 us settling with 60 us
+dwell 0.18-0.20), whole-hop level within 0.03 dB. Settling from 6 to 20 us
+gave the same spurs (median 0.2-0.45 dB). Only the LO leakage at the hop
+centre reads ~4 dB higher with the short dwell (the AD9361's DC tracking has
+less time per hop); the viewers hide those bins by default.
