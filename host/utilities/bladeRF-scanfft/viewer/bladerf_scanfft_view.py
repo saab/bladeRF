@@ -10,14 +10,19 @@ run, so frame s of a run belongs to hop s // F, hop frequency (s // F) % n;
 the frame header carries the run tag. See hdl/fpga/ip/nuand/synthesis/rx_hop.
 
   python3 bladerf_scanfft_view.py [--fpga scanfftxA9.rbf] [--range 2e9:6e9:50e6]
-                                  [--dwell 50] [--nfft 1024] [--gain 40] [--start]
+                                  [--settle 12] [--nfft 1024] [--gain 40] [--start]
+                                  [--fixed-dwell --dwell 50]
 
 If the FPGA is not the scanfft revision, the newest hdl/quartus/scanfftx*/*.rbf
 of this tree is loaded (RAM only), or the one given with --fpga.
 
 Speed: with up to 8 hop frequencies all fast lock profiles sit in the AD9361
 (preload mode) and a hop takes ~2 us, so the dwell is the settling time plus
-the FFT window. With more, the FPGA reloads a profile per hop (~23 us).
+the FFT window. With more, the FPGA reloads a profile per hop: ~23 us for a
+whole profile, less with delta loads (only the bytes that differ from what the
+fast lock slot holds). "Fastest" timing (default) gives every hop its own
+dwell: settling + FFT window, or the load time of the next profile if longer,
+with 10 us extra settling after the jump back to the start of a wide range.
 Gain and FFT changes pause the hopper for a moment; range, rate, dwell and
 settling restart the scan (fast lock profiles are reused until Recalibrate).
 
@@ -45,7 +50,8 @@ import scanfft_proc  # noqa: E402
 from bladerf_scan_view import (  # noqa: E402  shared with the host-FFT scan viewer
     BladeRFError, CH_RX0, GAIN_MGC, HOP_MAX, PROFILE_CACHE, R_BUSYMAX, R_CTRL, R_DWELL, R_HOPS,
     R_LAST, R_MISSED, R_POLLS, R_START_HI, R_START_LO, R_TABLE, RXFIR_BYPASS, RXFIR_DEC1, Radio, check,
-    fix_alc, hop_freqs, lib)
+    fix_alc, hop_freqs, lib, INFO_DELTA, INFO_PE, CTRL_DELTA, CTRL_PE, skip_masks, write_table,
+    SpurUI, hide_clock_spurs)
 
 try:
     from PyQt6 import QtCore, QtWidgets
@@ -80,6 +86,38 @@ def busy_us(nhops):
     return BUSY_US_PRELOAD if nhops <= 8 else BUSY_US_NORMAL
 
 
+# Fastest timing (rx_hop delta loads + per-entry dwell/settle): a profile
+# load costs ~1.24 us per written byte (one 48-bit SPI transfer at 40 MHz),
+# and after the jump back to the start of a wide range the LO gets extra time
+BYTE_US = 1.24
+MARGIN_US = 1.5
+JUMP_HZ, JUMP_EXTRA_US = 500e6, 10.0
+TYPICAL_BYTES = 11                     # measured over 2-6 GHz: median 10, max 14 of 16
+
+
+def load_us(nbytes, nhops):
+    """Hop sequence (recall, port, polls, load of the next profile)."""
+    if nhops <= 8:
+        return BUSY_US_PRELOAD
+    return BUSY_US_NORMAL - (16 - nbytes) * BYTE_US
+
+
+def hop_timing(freqs, rate, settle, window, nbytes):
+    """Per-entry (dwell, settle) in samples: the hop of entry e gets its
+    settling time (more after a big jump) plus the FFT window, or the time
+    the load during it (of entry e + 1) needs, whichever is longer."""
+    n = len(freqs)
+    us = rate * 1e-6
+    dwells, settles = [], []
+    for e in range(n):
+        s = settle + (int(np.ceil(JUMP_EXTRA_US * us)) if abs(freqs[e] - freqs[e - 1]) > JUMP_HZ else 0)
+        d = max(s + window + int(np.ceil(0.5 * us)),
+                int(np.ceil((load_us(nbytes[(e + 1) % n], n) + MARGIN_US) * us)))
+        settles.append(s)
+        dwells.append(d)
+    return dwells, settles
+
+
 # ---------------------------------------------------------------------------
 # Acquisition: RX thread (raw FFT words into a pool of buffers) + this thread
 # (frame sorting, live commands, hopper status, which also feeds its watchdog)
@@ -93,13 +131,17 @@ class Acquisition(threading.Thread):
         super().__init__(daemon=True)
         self.cfg = dict(cfg)
         self.fpga = fpga
+        self.ctrl = 1                  # hopper CTRL at run: + delta loads, per-entry timing
+        self.nbytes = None             # profile bytes written per load, per entry
+        self.pe_ok = False
         self.cmds = queue.Queue()
         self.stop_evt = threading.Event()
         self.lock = threading.Lock()
         self.pending = None
         self.stats = dict(phase="starting", error=None, running=False, hops=0, missed=0, gaps=0,
                           bad=0, stale=0, late=0, frames=0, used=0, dropped=0, busymax=0.0, words=0,
-                          load=0.0, timeouts=0, preload=False, tag=None, fpga_note="")
+                          load=0.0, timeouts=0, preload=False, tag=None, fpga_note="",
+                          timing="", sweep_us=0.0)
         self.full, self.free = queue.Queue(), queue.Queue()
         self.rx_err = None
         self.dropped = 0
@@ -205,17 +247,42 @@ class Acquisition(threading.Thread):
         check(lib.bladerf_set_gain(dev, CH_RX0, int(c["gain"])), "set_gain")
         fix_alc(prof)
         self._phase("loading hop table")
-        for i, (p, r4) in enumerate(zip(prof, port)):
-            for w in range(4):
-                radio.wr(R_TABLE + 8 * i + w,
-                         p[4 * w] | p[4 * w + 1] << 8 | p[4 * w + 2] << 16 | p[4 * w + 3] << 24)
-            # RX1 only; low band (< 3 GHz) = 2, high band = 1, RX2 switch off
-            radio.wr(R_TABLE + 8 * i + 4, r4 | (2 if freqs[i] < 3e9 else 1) << 8)
+        info = radio.rd(R_INFO)
+        masks = skip_masks(prof) if info & INFO_DELTA and len(freqs) > 8 else None
+        self.ctrl = 1 | (CTRL_DELTA if masks is not None else 0)
+        self.nbytes = [16 - bin(m).count("1") for m in (masks or [0] * len(freqs))]
+        self.pe_ok = bool(info & INFO_PE)
+        write_table(radio, freqs, prof, port, masks)
         radio.wr(R_LAST, len(freqs) - 1)
         radio.wr(R_DWELL, c["dwell"])
         radio.wr(R_POLLS, POLLS)
         radio.wr(R_SETTLE, c["settle"])
         radio.wr(R_WINLEN, c["frames"] * c["nfft"])
+        self._write_timing(radio)
+
+    def _write_timing(self, radio):
+        """Per-entry dwell / settle (table words 6, 7) for the fastest timing."""
+        c = self.cfg
+        n = len(c["freqs"])
+        if c.get("auto") and self.pe_ok:
+            dwells, settles = hop_timing(c["freqs"], c["rate"], c["settle"],
+                                         c["frames"] * c["nfft"], self.nbytes)
+            for i in range(n):
+                radio.wr(R_TABLE + 8 * i + 6, dwells[i])
+                radio.wr(R_TABLE + 8 * i + 7, settles[i])
+            self.ctrl |= CTRL_PE
+            sweep = sum(dwells)
+            timing = (f"dwell per hop {min(dwells) / c['rate'] * 1e6:.1f}-"
+                      f"{max(dwells) / c['rate'] * 1e6:.1f} us")
+        else:
+            self.ctrl &= ~CTRL_PE
+            sweep = n * c["dwell"]
+            timing = f"dwell {c['dwell'] / c['rate'] * 1e6:.1f} us" + (
+                " (bitstream without per-hop timing)" if c.get("auto") else "")
+        if self.ctrl & CTRL_DELTA:
+            timing += ", delta loads"
+        with self.lock:
+            self.stats.update(timing=timing, sweep_us=sweep / c["rate"] * 1e6)
 
     def _hopper_stop(self, radio):
         radio.wr(R_CTRL, 0)
@@ -229,7 +296,7 @@ class Acquisition(threading.Thread):
         start = radio.timestamp() + int(self.cfg["rate"]) // 10
         radio.wr(R_START_LO, start & 0xFFFFFFFF)
         radio.wr(R_START_HI, start >> 32)
-        radio.wr(R_CTRL, 1)
+        radio.wr(R_CTRL, self.ctrl)
         time.sleep(0.002)
         ctrl = radio.rd(R_CTRL)
         self.start_wall = time.time()
@@ -298,6 +365,7 @@ class Acquisition(threading.Thread):
                         check(lib.bladerf_set_gain(dev, CH_RX0, int(self.cfg["gain"])), "set_gain")
                     if {"nfft", "window", "frames"} & kw.keys():
                         radio.wr(R_WINLEN, self.cfg["frames"] * self.cfg["nfft"])
+                        self._write_timing(radio)        # the window is part of each dwell
                         self._gpio_fft(dev)
                     bad = parser.bad
                     parser = self._new_parser(self._hopper_start(radio))
@@ -383,22 +451,24 @@ LO_HIDE_BINS = 3
 
 # Presets: (name, start MHz, stop MHz, step MHz, dwell us, settle us, FFT size, gain dB, description)
 PRESETS = [
-    ("Full range 2-6 GHz", 2000, 6000, 50, 50, 30, 1024, 40,
-     "80 hops of 50 us: the whole range every 4 ms (250 sweeps/s), one 1024-point FFT per hop."),
-    ("Wi-Fi / Bluetooth 2.4 GHz", 2400, 2500, 50, 35, 25, 512, 40,
-     "2 hops, preload mode: the ISM band every 70 us."),
-    ("LTE 2600 (2.5-2.7 GHz)", 2500, 2700, 50, 35, 25, 512, 35,
-     "4 hops, preload mode: band 7 every 140 us."),
-    ("S-band radar (2.7-3.1 GHz)", 2700, 3100, 50, 35, 25, 512, 45,
-     "8 hops, preload mode: 400 MHz every 280 us. Pulses show in the peak waterfall."),
-    ("5G NR n78 (3.4-3.8 GHz)", 3400, 3800, 50, 35, 25, 512, 45,
-     "8 hops, preload mode: the band every 280 us."),
-    ("Wi-Fi 5 GHz (5.15-5.85 GHz)", 5150, 5850, 50, 50, 30, 1024, 50,
-     "14 hops of 50 us: the 5 GHz Wi-Fi band every 700 us."),
+    ("Full range 2-6 GHz", 2000, 6000, 50, 50, 12, 1024, 40,
+     "80 hops, one 1024-point FFT per hop."),
+    ("Full range 2-6 GHz, fast", 2000, 6000, 50, 50, 12, 512, 40,
+     "80 hops, one 512-point FFT per hop (120 kHz bins): the fastest full sweep."),
+    ("Wi-Fi / Bluetooth 2.4 GHz", 2400, 2500, 50, 35, 12, 512, 40,
+     "2 hops, preload mode."),
+    ("LTE 2600 (2.5-2.7 GHz)", 2500, 2700, 50, 35, 12, 512, 35,
+     "4 hops, preload mode: band 7."),
+    ("S-band radar (2.7-3.1 GHz)", 2700, 3100, 50, 35, 12, 512, 45,
+     "8 hops, preload mode. Pulses show in the peak waterfall."),
+    ("5G NR n78 (3.4-3.8 GHz)", 3400, 3800, 50, 35, 12, 512, 45,
+     "8 hops, preload mode."),
+    ("Wi-Fi 5 GHz (5.15-5.85 GHz)", 5150, 5850, 50, 50, 12, 1024, 50,
+     "14 hops: the 5 GHz Wi-Fi band."),
 ]
 
 
-class Viewer(QtWidgets.QMainWindow):
+class Viewer(SpurUI, QtWidgets.QMainWindow):
     def __init__(self, args):
         super().__init__()
         self.setWindowTitle("bladeRF wideband scan, FFT on the FPGA")
@@ -451,8 +521,17 @@ class Viewer(QtWidgets.QMainWindow):
         self.dwell.setToolTip("Time per hop. The FPGA's hop sequence takes ~23 us, or ~3 us\n"
                               "with up to 8 hops (preload mode).")
         self.settle = spin(0, 10000, args.settle, " us", 1)
-        self.settle.setToolTip("Dropped after each hop while the LO settles (measured 12 us\n"
-                               "typical, 25 us worst), before the FFT window.")
+        self.settle.setToolTip("Dropped after each hop while the LO settles, before the FFT window.\n"
+                               "On an xA9 over 2-6 GHz, spectra with 12 us matched those with 40 us\n"
+                               "(spurs within 0.3 dB median); the LO is within 132 Hz after 17 us.")
+        self.fast = QtWidgets.QCheckBox("Fastest (dwell per hop)")
+        self.fast.setChecked(not args.fixed_dwell)
+        self.fast.setToolTip("Each hop lasts its settling time plus the FFT window, or as long as\n"
+                             "loading the next LO profile takes if that is longer (only the bytes\n"
+                             "that change are written). The hop after the jump back to the start\n"
+                             "gets 10 us more settling. Needs a scanfft bitstream from 2026-12-10\n"
+                             "on; older ones use the fixed dwell.")
+        self.dwell.setEnabled(not self.fast.isChecked())
         self.gain = QtWidgets.QSpinBox()
         self.gain.setRange(-15, 60)
         self.gain.setValue(args.gain)
@@ -477,6 +556,7 @@ class Viewer(QtWidgets.QMainWindow):
         self.show_max = QtWidgets.QCheckBox("Max per update")
         self.hide_lo = QtWidgets.QCheckBox("Hide LO leakage")
         self.hide_lo.setChecked(True)
+        self._spur_widgets()
         self.wf_src = QtWidgets.QComboBox()
         self.wf_src.addItems(["Mean", "Peak"])
         self.wf_src.setToolTip("Peak: strongest frame per update, shows short bursts.")
@@ -495,12 +575,14 @@ class Viewer(QtWidgets.QMainWindow):
 
         for label, w in (("Preset", self.preset), (None, self.preset_info), ("Start", self.fa),
                          ("Stop", self.fb), ("Hop step", self.step), ("Sample rate", self.rate),
-                         ("Dwell", self.dwell), ("Settling", self.settle), ("RX gain", self.gain),
+                         ("Timing", self.fast), ("Dwell", self.dwell), ("Settling", self.settle),
+                         ("RX gain", self.gain),
                          ("FFT size", self.size), ("Window", self.window), ("FFTs per hop", self.frames),
                          ("Smoothing", self.avg), (None, self.hold), (None, self.show_max),
-                         (None, self.hide_lo), ("Waterfall", self.wf_src), ("  Colors", self.wfc_mode),
+                         (None, self.hide_lo), (None, self.hide_spurs), (None, self.sub_spurs),
+                         ("Waterfall", self.wf_src), ("  Colors", self.wfc_mode),
                          ("  Color min", self.wfc_min), ("  Color max", self.wfc_max), (None, reset),
-                         (None, self.recal), (None, self.start_btn)):
+                         (None, self.recal), (None, self.spur_btn), (None, self.start_btn)):
             if label is None:
                 form.addRow(w)
             else:
@@ -545,6 +627,9 @@ class Viewer(QtWidgets.QMainWindow):
                     self.rate.currentIndexChanged, self.dwell.valueChanged, self.settle.valueChanged):
             sig.connect(self._to_custom)
             sig.connect(self.restart_if_running)
+        self.fast.toggled.connect(self.dwell.setDisabled)
+        self.fast.toggled.connect(self._to_custom)
+        self.fast.toggled.connect(self.restart_if_running)
         self.gain.valueChanged.connect(self._to_custom)
         self.gain.valueChanged.connect(lambda v: self.live(gain=v))
         for sig in (self.size.currentIndexChanged, self.frames.currentIndexChanged, self.window.toggled):
@@ -574,8 +659,17 @@ class Viewer(QtWidgets.QMainWindow):
         freqs = hop_freqs(fa, fb, step)
         if not 2 <= len(freqs) <= HOP_MAX:
             return None, f"{len(freqs)} hops: must be 2 to {HOP_MAX}. Change the range or step."
-        dwell = int(self.dwell.value() * 1e-6 * rate)
         settle = int(self.settle.value() * 1e-6 * rate)
+        if self.fast.isChecked():
+            fr = self.frames.currentData() or 1
+            win = fr * nfft
+            est, _ = hop_timing(freqs, rate, settle, win, [TYPICAL_BYTES] * len(freqs))
+            # fixed dwell, used if the bitstream has no per-hop timing
+            dwell = max(settle + win + int(0.5e-6 * rate), int((busy_us(len(freqs)) + 1) * 1e-6 * rate))
+            return dict(rate=rate, step=step, freqs=freqs, dwell=dwell, settle=settle, nfft=nfft,
+                        frames=fr, window=self.window.isChecked(), gain=self.gain.value(),
+                        auto=True, est_sweep=sum(est)), None
+        dwell = int(self.dwell.value() * 1e-6 * rate)
         fit = (dwell - settle) // nfft
         need = busy_us(len(freqs)) + 1
         if self.dwell.value() < need or fit < 1:
@@ -583,7 +677,8 @@ class Viewer(QtWidgets.QMainWindow):
                           f"the settling time plus one FFT ({nfft / rate * 1e6:.1f} us).")
         fr = fit if not self.frames.currentData() else min(self.frames.currentData(), fit)
         return dict(rate=rate, step=step, freqs=freqs, dwell=dwell, settle=settle, nfft=nfft,
-                    frames=fr, window=self.window.isChecked(), gain=self.gain.value()), None
+                    frames=fr, window=self.window.isChecked(), gain=self.gain.value(),
+                    auto=False, est_sweep=len(freqs) * dwell), None
 
     def update_info(self):
         c, err = self.config()
@@ -591,12 +686,15 @@ class Viewer(QtWidgets.QMainWindow):
             self.info.setText(f"<b>{err}</b>")
             return
         rate, n = c["rate"], len(c["freqs"])
-        sweep = n * c["dwell"] / rate
+        sweep = c["est_sweep"] / rate
         used = c["frames"] * c["nfft"] / rate
-        usb = c["frames"] * c["nfft"] * 4 / (c["dwell"] / rate)
+        usb = c["frames"] * c["nfft"] * 4 * n / sweep
         mode = "preload mode (profiles stay in the AD9361)" if n <= 8 else "profile reload per hop"
+        if c["auto"]:
+            mode += f", dwell per hop (about {sweep / n * 1e6:.1f} us)"
         self.info.setText(
-            f"{n} hops, {mode}. Sweep {sweep * 1e3:.3f} ms ({1 / sweep:,.0f}/s). Each frequency is seen "
+            f"{n} hops, {mode}. Sweep {'about ' if c['auto'] else ''}{sweep * 1e3:.3f} ms "
+            f"({1 / sweep:,.0f}/s). Each frequency is seen "
             f"{used * 1e6:.1f} us of every {sweep * 1e3:.3f} ms ({100 * used / sweep:.1f}%), "
             f"{c['frames']} FFT{'s' if c['frames'] > 1 else ''} of {c['nfft']} per hop on the FPGA, "
             f"bin {rate / c['nfft'] / 1e3:.0f} kHz. USB {usb / 1e6:.0f} MB/s. Levels are not calibrated.")
@@ -704,8 +802,11 @@ class Viewer(QtWidgets.QMainWindow):
             f"{fps:,.0f} frames/s, USB {wps * 4 / 1e6:.0f} MB/s | hops {st['hops']:,} "
             f"{b0}missed {st['missed']}  gaps {st['gaps']}  dropped {st['dropped']:,}  "
             f"bad hdr {st['bad']}{b1}  old-run frames {st['stale']}  late {st['late']} | hop sequence max "
-            f"{st['busymax']:.1f} us | host {100 * st['load']:.0f}%"
-            f"{' | ' + st['fpga_note'] if st['fpga_note'] else ''}")
+            f"{st['busymax']:.1f} us | "
+            f"{st['timing'] + ', sweep ' + format(st['sweep_us'] / 1e3, '.3f') + ' ms | ' if st['timing'] else ''}"
+            f"host {100 * st['load']:.0f}%"
+            f"{' | ' + st['fpga_note'] if st['fpga_note'] else ''}"
+            f"{' | ' + self.spur_note if self.spur_note else ''}")
 
     @staticmethod
     def _hide_lo(a, off):
@@ -732,12 +833,17 @@ class Viewer(QtWidgets.QMainWindow):
             return
         acc, mx, cnt, proc = p
         with np.errstate(divide="ignore", invalid="ignore"):
-            mean = 10 * np.log10(acc / cnt[:, None] / proc.ref + 1e-30)
-            peak = 10 * np.log10(mx / proc.ref + 1e-30)
+            mean, peak = acc / cnt[:, None] / proc.ref, mx / proc.ref
+            mean, peak = self._spurs(mean, peak, cnt, c)
+            mean = 10 * np.log10(mean + 1e-30)
+            peak = 10 * np.log10(peak + 1e-30)
         mean[cnt == 0] = np.nan
         peak[cnt == 0] = np.nan
         if self.hide_lo.isChecked():
             mean, peak = self._hide_lo(mean, proc.off), self._hide_lo(peak, proc.off)
+        if self.hide_spurs.isChecked():
+            mean = hide_clock_spurs(mean, proc.freqs, proc.off)
+            peak = hide_clock_spurs(peak, proc.freqs, proc.off)
         f = proc.freq_axis
         mean, peak = mean.ravel(), peak.ravel()
         key = (f[0], f[-1], len(f))
@@ -796,7 +902,9 @@ def main():
                     help="scan range and hop spacing in Hz (default 2e9:6e9:50e6)")
     ap.add_argument("--rate", type=float, default=61.44e6)
     ap.add_argument("--dwell", type=float, default=50, help="us per hop (default 50)")
-    ap.add_argument("--settle", type=float, default=30, help="us dropped after each hop (default 30)")
+    ap.add_argument("--settle", type=float, default=12, help="us dropped after each hop (default 12)")
+    ap.add_argument("--fixed-dwell", action="store_true",
+                    help="use --dwell for every hop instead of the fastest per-hop timing")
     ap.add_argument("--gain", type=int, default=40)
     ap.add_argument("--nfft", type=int, default=1024, choices=[2 ** k for k in range(6, 13)])
     ap.add_argument("--start", action="store_true", help="start scanning immediately")
