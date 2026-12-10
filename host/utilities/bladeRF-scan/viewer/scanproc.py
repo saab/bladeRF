@@ -30,7 +30,7 @@ def blackman_harris(n):
 
 
 class ScanProcessor:
-    def __init__(self, freqs, rate, step, dwell, settle, nfft, frames=0, start=0):
+    def __init__(self, freqs, rate, step, dwell, settle, nfft, frames=0, start=0, window=True):
         """freqs: hop centre frequencies (Hz); dwell, settle in samples;
         frames: FFTs per hop (0 = as many as fit)."""
         self.freqs = np.asarray(freqs, float)
@@ -41,7 +41,7 @@ class ScanProcessor:
         if fit < 1:
             raise ValueError("dwell too short for the settling time plus one FFT")
         self.frames = fit if frames <= 0 else min(frames, fit)
-        self.win = blackman_harris(self.nfft)
+        self.win = blackman_harris(self.nfft) if window else np.ones(self.nfft, np.float32)
         # bins of each hop that cover its own step: [-step/2, step/2)
         off = (np.arange(self.nfft) - self.nfft // 2) * rate / self.nfft
         keep = (off >= -step / 2) & (off < step / 2)
@@ -49,7 +49,7 @@ class ScanProcessor:
         self.off = off[keep]
         self.k = len(self.sel)
         self.freq_axis = (self.freqs[:, None] + self.off[None, :]).ravel()
-        self.ref = (2048.0 * self.nfft * BH_GAIN) ** 2   # full-scale sinusoid
+        self.ref = (2048.0 * self.nfft * (BH_GAIN if window else 1.0)) ** 2   # full-scale sinusoid
         self.lost = 0                    # samples missing in the stream (timestamp gaps)
         self.expect = None               # timestamp of the next sample
         self.restart(start)

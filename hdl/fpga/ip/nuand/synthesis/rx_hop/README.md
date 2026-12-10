@@ -147,3 +147,18 @@ dwell 0.18-0.20), whole-hop level within 0.03 dB. Settling from 6 to 20 us
 gave the same spurs (median 0.2-0.45 dB). Only the LO leakage at the hop
 centre reads ~4 dB higher with the short dwell (the AD9361's DC tracking has
 less time per hop); the viewers hide those bins by default.
+
+### Clock spurs on bin centres (viewers, 2026-12-10)
+
+The board's spurs sit at fixed RF frequencies k x 38.4 MHz (they leak in at
+the RF input), so no hop placement removes them. But the sample clock and the
+LO come from the same 38.4 MHz reference, so the spurs are coherent with the
+FFT bins: with hop centres on multiples of rate/64 (960 kHz at 61.44 MSPS),
+every harmonic lands exactly on a bin centre for every FFT size. "Align bins
+to clock spurs" (default on) does that, keeping the number of hops (the step
+grows by < 1 MHz, e.g. 50.88 MHz; 2-6 GHz needs 79 hops) and every LO within
+70 MHz..6 GHz. On hardware (2-6 GHz, N=1024): every strong spur on its
+predicted bin (80% unaligned), 3 bins wide with the window and 1 bin without
+(up to 21 unaligned, next to live signals); Hide clock spurs then leaves at
+most +0.6 dB (window) / +2.6 dB (no window) over the floor, against +24.8 dB
+unaligned.

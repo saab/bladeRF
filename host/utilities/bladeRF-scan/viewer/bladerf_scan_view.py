@@ -152,6 +152,59 @@ def hop_freqs(fa, fb, step):
     return fa + (np.arange(n) + 0.5) * step
 
 
+REF_HZ = 38.4e6                # the board's reference clock (its harmonics show as spurs)
+ALIGN_MIN_N = 64               # smallest FFT size: an aligned grid suits every size above
+
+
+def align_unit(rate):
+    """Hop centres on multiples of this put every multiple of REF_HZ on an
+    FFT bin centre for every FFT size >= ALIGN_MIN_N (sample clock and LO
+    both come from REF_HZ, so the spurs are coherent with the bins); None
+    if the rate does not allow it."""
+    u = rate / ALIGN_MIN_N
+    h = REF_HZ / u
+    return u if abs(h - round(h)) < 1e-9 else None
+
+
+LO_MIN, LO_MAX = 70e6, 6e9    # AD9361 RX LO range (libbladeRF)
+
+
+def hop_grid(fa, fb, step, rate, align=True, max_step=None):
+    """-> (hop centres, step). With align, the hops keep their number and
+    the step is rounded up to a multiple of align_unit(rate) (by less than
+    one unit), or else rounded down with one hop more (if the wider step
+    would pass max_step or a centre would leave the LO range); the centres
+    sit on multiples of the unit, still covering fa..fb, with the reference
+    harmonics as far from every hop centre (its LO leakage) as the grid
+    allows."""
+    u = align_unit(rate) if align else None
+    if u is None:
+        return hop_freqs(fa, fb, step), step
+    n = int(np.ceil((fb - fa) / step - 1e-9))
+    su_up = int(np.ceil((fb - fa) / (n * u) - 1e-9))
+    su_dn = int(step // u)
+    h = int(round(REF_HZ / u))
+    for su in (su_up, su_dn):
+        if su < 1 or (max_step is not None and su * u > max_step):
+            continue
+        n = int(np.ceil((fb - fa) / (su * u) - 1e-9))
+        lo = max(int(np.ceil(fb / u - n * su + su / 2 - 1e-9)),       # last hop reaches fb
+                 int(np.ceil(LO_MIN / u - 1e-9)))
+        hi = min(int(np.floor(fa / u + su / 2 + 1e-9)),               # first hop reaches fa
+                 int(np.floor(LO_MAX / u + 1e-9)) - su * (n - 1))
+        if lo > hi:
+            continue
+        mid = (lo + hi) / 2
+        best = None
+        for c0 in range(lo, hi + 1):
+            r = (c0 + su * np.arange(n)) % h
+            key = (int(np.minimum(r, h - r).min()), -abs(c0 - mid))   # clearance, then centred
+            if best is None or key > best[0]:
+                best = (key, c0)
+        return (best[1] + su * np.arange(n)) * u, su * u
+    return hop_freqs(fa, fb, step), step
+
+
 class Radio:
     """The device calls the scan needs."""
 
@@ -387,7 +440,7 @@ class Acquisition(threading.Thread):
     def _new_proc(self, start):
         c = self.cfg
         return scanproc.ScanProcessor(c["freqs"], c["rate"], c["step"], c["dwell"], c["settle"],
-                                      c["nfft"], c["frames"], start)
+                                      c["nfft"], c["frames"], start, c.get("window", True))
 
     def run(self):
         dev = C.c_void_p()
@@ -450,7 +503,7 @@ class Acquisition(threading.Thread):
                         proc.lost = lost
                         with self.lock:
                             self.pending = None
-                    if {"nfft", "frames"} & kw.keys():
+                    if {"nfft", "frames", "window"} & kw.keys():
                         lost, expect, start = proc.lost, proc.expect, proc.start
                         proc = self._new_proc(start)
                         proc.lost, proc.expect = lost, expect
@@ -556,16 +609,20 @@ SPUR_CAL_S = 5.0            # averaging time of a spur map
 SPUR_DIR = os.path.join(os.path.expanduser("~"), ".cache", "bladerf-scan")
 
 
-def hide_clock_spurs(a, freqs, off, half=SPUR_HIDE_BINS):
+def hide_clock_spurs(a, freqs, off, window=True, half=SPUR_HIDE_BINS):
     """a: (n, k) dB per hop; fill the bins around every multiple of CLOCK_HZ
-    linearly from their neighbours (as the LO leakage)."""
+    linearly from their neighbours (as the LO leakage). A spur exactly on a
+    bin centre (aligned hop grid) without a window is one bin wide: only
+    that bin is filled."""
     a = a.copy()
     k = a.shape[1]
     step = off[1] - off[0]
     for e, fe in enumerate(freqs):
         lo_f, hi_f = fe + off[0], fe + off[-1]
         for m in range(int(np.ceil(lo_f / CLOCK_HZ)), int(np.floor(hi_f / CLOCK_HZ)) + 1):
-            j = int(round((m * CLOCK_HZ - fe - off[0]) / step))
+            jx = (m * CLOCK_HZ - fe - off[0]) / step
+            j = int(round(jx))
+            half = 0 if not window and abs(jx - j) < 1e-3 else SPUR_HIDE_BINS
             lo, hi = j - half - 1, j + half + 1
             if lo < 0 and hi >= k:
                 continue
@@ -822,6 +879,17 @@ class Viewer(SpurUI, QtWidgets.QMainWindow):
         self.recal.setToolTip("Measure the fast lock profiles again (they drift with temperature),\n"
                               "then restart the scan.")
         self.recal.clicked.connect(self.recalibrate)
+        self.align = QtWidgets.QCheckBox("Align bins to clock spurs")
+        self.align.setChecked(True)
+        self.align.setToolTip("Hop centres on multiples of rate/64 and the step rounded up (by less\n"
+                              "than 1 MHz, same number of hops): every multiple of the 38.4 MHz\n"
+                              "reference then falls exactly on an FFT bin centre. Each clock spur\n"
+                              "reads the same in every hop and run; without the window it is one\n"
+                              "bin wide, so Hide clock spurs blanks only that bin.")
+        self.window = QtWidgets.QCheckBox("Blackman-Harris")
+        self.window.setChecked(True)
+        self.window.setToolTip("Off: rectangular window. Leaks around strong signals, but with\n"
+                               "aligned bins a clock spur stays in one bin.")
         self.start_btn = QtWidgets.QPushButton("Start")
         self.start_btn.clicked.connect(self.toggle)
 
@@ -830,11 +898,13 @@ class Viewer(SpurUI, QtWidgets.QMainWindow):
         form.addRow("Start", self.fa)
         form.addRow("Stop", self.fb)
         form.addRow("Hop step", self.step)
+        form.addRow(self.align)
         form.addRow("Sample rate", self.rate)
         form.addRow("Dwell", self.dwell)
         form.addRow("Settling", self.settle)
         form.addRow("RX gain", self.gain)
         form.addRow("FFT size", self.size)
+        form.addRow("Window", self.window)
         form.addRow("FFTs per hop", self.frames)
         form.addRow("Smoothing", self.avg)
         form.addRow(self.hold)
@@ -891,11 +961,13 @@ class Viewer(SpurUI, QtWidgets.QMainWindow):
 
         self.preset.currentIndexChanged.connect(lambda _: self.apply_preset())
         for sig in (self.fa.valueChanged, self.fb.valueChanged, self.step.valueChanged,
-                    self.rate.currentIndexChanged, self.dwell.valueChanged, self.settle.valueChanged):
+                    self.rate.currentIndexChanged, self.dwell.valueChanged, self.settle.valueChanged,
+                    self.align.toggled):
             sig.connect(self._to_custom)
             sig.connect(self.restart_if_running)
         self.gain.valueChanged.connect(self._to_custom)
         self.gain.valueChanged.connect(lambda v: self.live(gain=v))
+        self.window.toggled.connect(lambda _: self.live_fft())
         self.size.currentIndexChanged.connect(lambda _: self.live_fft())
         self.frames.currentIndexChanged.connect(lambda _: self.live_fft())
         self.wfc_mode.currentIndexChanged.connect(lambda _: self.wfc_changed())
@@ -920,7 +992,7 @@ class Viewer(SpurUI, QtWidgets.QMainWindow):
             return None, "Stop must be above start."
         if step > rate:
             return None, "The hop step must not exceed the sample rate."
-        freqs = hop_freqs(fa, fb, step)
+        freqs, step = hop_grid(fa, fb, step, rate, self.align.isChecked(), max_step=rate)
         if not 2 <= len(freqs) <= HOP_MAX:
             return None, f"{len(freqs)} hops: must be 2 to {HOP_MAX}. Change the range or step."
         dwell, settle = int(dwell_us * 1e-6 * rate), int(settle_us * 1e-6 * rate)
@@ -928,7 +1000,8 @@ class Viewer(SpurUI, QtWidgets.QMainWindow):
             return None, (f"Dwell too short: it needs more than {HOP_BUSY_US + 1:.0f} us and room for "
                           f"the settling time plus one FFT ({nfft / rate * 1e6:.1f} us).")
         return dict(rate=rate, step=step, freqs=freqs, dwell=dwell, settle=settle, nfft=nfft,
-                    frames=self.frames.currentData(), gain=self.gain.value()), None
+                    frames=self.frames.currentData(), gain=self.gain.value(),
+                    window=self.window.isChecked()), None
 
     def update_info(self):
         c, err = self.config()
@@ -941,7 +1014,7 @@ class Viewer(SpurUI, QtWidgets.QMainWindow):
         sweep = n * c["dwell"] / rate
         used = fr * c["nfft"] / rate
         self.info.setText(
-            f"{n} hops, sweep {sweep * 1e3:.2f} ms ({1 / sweep:,.0f}/s). Each frequency is seen "
+            f"{n} hops of {c['step'] / 1e6:.2f} MHz, sweep {sweep * 1e3:.2f} ms ({1 / sweep:,.0f}/s). Each frequency is seen "
             f"{used * 1e6:.0f} us of every {sweep * 1e3:.2f} ms ({100 * used / sweep:.1f}%), "
             f"{fr} FFT{'s' if fr > 1 else ''} of {c['nfft']} per hop, "
             f"bin {rate / c['nfft'] / 1e3:.0f} kHz. Levels are not calibrated; the gain table "
@@ -988,7 +1061,7 @@ class Viewer(SpurUI, QtWidgets.QMainWindow):
         c, err = self.config()
         if err:
             return
-        self.live(nfft=c["nfft"], frames=c["frames"])
+        self.live(nfft=c["nfft"], frames=c["frames"], window=c["window"])
 
     def restart_if_running(self, *_):
         if self.acq and self.acq.is_alive():
@@ -1088,8 +1161,8 @@ class Viewer(SpurUI, QtWidgets.QMainWindow):
         if self.hide_lo.isChecked():
             mean, peak = self._hide_lo(mean, proc.off), self._hide_lo(peak, proc.off)
         if self.hide_spurs.isChecked():
-            mean = hide_clock_spurs(mean, proc.freqs, proc.off)
-            peak = hide_clock_spurs(peak, proc.freqs, proc.off)
+            mean = hide_clock_spurs(mean, proc.freqs, proc.off, c.get("window", True))
+            peak = hide_clock_spurs(peak, proc.freqs, proc.off, c.get("window", True))
         f = proc.freq_axis
         mean, peak = mean.ravel(), peak.ravel()
         key = (f[0], f[-1], len(f))
