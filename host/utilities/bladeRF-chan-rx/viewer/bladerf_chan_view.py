@@ -5,10 +5,15 @@ FPGA revision (RX mux mode 5, 2x oversampled polyphase channelizer).
 
 Same layout as the FFT viewer (bladeRF-fft-rx/viewer): settings and presets
 on the left, channel power spectrum and waterfall in the middle, channel
-detail on the right.
+detail on the right. The common viewer functions (FPGA image, RX FIR, clock
+spurs, display, presets) are in ../../viewer-common.
 
   python3 bladerf_chan_view.py [--fpga channelizerxA9.rbf] [--preset N]
         [--freq 2440e6] [--rate 30.72e6] [-M 64] [--oversample] [--start]
+
+If the FPGA is not the channelizer revision, the newest
+hdl/quartus/channelizerx*/*.rbf of this tree is loaded (RAM only); --fpga
+loads the given one.
 
 Output modes:
   All channels   the FPGA sends every channel, frame by frame. The spectrum
@@ -23,8 +28,6 @@ Integrity counters in the status bar must stay at 0 in a continuous setup:
   lost     frames missing from the frame counter beyond the decimation
   drop     FPGA drop flags / DROP counter (frames that did not fit)
 """
-import argparse
-import ctypes as C
 import os
 import queue
 import sys
@@ -33,25 +36,20 @@ import time
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "..", "..", "viewer-common"))
 import chan_host as ch  # noqa: E402
-from chan_host import lib, check, RX  # noqa: E402
+import bladerf_common as bc  # noqa: E402
+from bladerf_common import RX, check, lib, COLORS, DB_FLOOR, QtCore, QtGui, QtWidgets, pg  # noqa: E402
 
-try:
-    from PyQt6 import QtCore, QtGui, QtWidgets
-except ImportError:                      # pragma: no cover
-    from PyQt5 import QtCore, QtGui, QtWidgets
-import pyqtgraph as pg
-
-COLORS = ["#4fc3f7", "#ffb74d", "#e57373", "#81c784", "#ba68c8", "#fff176", "#4db6ac", "#f06292"]
 RING = 1 << 15             # samples kept per watched channel
-WATERFALL_ROWS = 300
+WATERFALL_ROWS = bc.WATERFALL_ROWS
 ZOOM_N = 1024              # FFT size of the channel detail spectrum
 IQ_BINS = 128              # constellation density grid
 IQ_LIM = 1.6               # constellation half-width, in envelope-level units
 IQ_MAX = 8192              # newest samples added to the constellation per refresh
 NORMAL_MAX, OVER_MIN, OVER_MAX = 61.44e6, 61.44e6, 122.88e6
-DB_FLOOR = -150.0
 
 
 def default_outgain(over, M):
@@ -142,12 +140,14 @@ class Acquisition(threading.Thread):
         self.lock = threading.Lock()
         self.plan = None
         self.acc = None           # all mode: summed power per frame position
+        self.mx = None            # all mode: strongest frame per position
         self.nacc = 0
         self.rings = {}           # k -> complex ring (newest last after take)
         self.wpos = {}
         self.count = {}           # k -> samples written in total
         self.stats = dict(frames=0, bad=0, lost=0, drop=0, fpga_drop=0, fpga_sat=0, words=0,
-                          timeouts=0, error=None, running=False, phase="starting")
+                          timeouts=0, error=None, running=False, phase="starting", fpga_note="",
+                          rxfir="")
 
     def set_live(self, **kw):
         self.cmds.put(kw)
@@ -156,13 +156,15 @@ class Acquisition(threading.Thread):
         self.stop_evt.set()
 
     def take(self):
+        """-> ((mean, peak, frames) or None, rings, stats); mean, peak: power
+        per frame position (all-channel mode)."""
         with self.lock:
             st = dict(self.stats)
-            acc, n = self.acc, self.nacc
-            self.acc, self.nacc = None, 0
+            acc, mx, n = self.acc, self.mx, self.nacc
+            self.acc, self.mx, self.nacc = None, None, 0
             rings = {k: np.roll(r, -self.wpos[k]) for k, r in self.rings.items()}
             st["count"] = dict(self.count)
-        return (None if acc is None or n == 0 else acc / n), rings, st
+        return (None if acc is None or n == 0 else (acc / n, mx, n)), rings, st
 
     def _phase(self, t):
         with self.lock:
@@ -184,7 +186,8 @@ class Acquisition(threading.Thread):
                 check(lib.bladerf_set_gain(dev, RX(k), int(c["gain"])), "set_gain")
 
     def run(self):
-        dev = C.c_void_p()
+        dev = None
+        fir_set = False
         c = self.cfg
         try:
             p = ch.plan(c["M"], c["sel"], c["rate"], eight=c["oversample"], over=c["oversample"],
@@ -192,14 +195,7 @@ class Acquisition(threading.Thread):
             with self.lock:
                 self.plan = p
             self._set_watch(c["sel"] if c["sel"] else c["watch"])
-            self._phase("opening device")
-            check(lib.bladerf_open(C.byref(dev), None), "open")
-            if self.fpga:
-                self._phase("loading FPGA image")
-                check(lib.bladerf_load_fpga(dev, self.fpga.encode()), f"load_fpga {self.fpga}")
-                lib.bladerf_close(dev)
-                dev = C.c_void_p()
-                check(lib.bladerf_open(C.byref(dev), None), "reopen")
+            dev, note = bc.open_device("channelizer", self.fpga, self._phase)
             self._phase("configuring radio")
             if p.over:
                 check(lib.bladerf_enable_feature(dev, ch.FEATURE_OVERSAMPLE, True), "OVERSAMPLE")
@@ -210,14 +206,14 @@ class Acquisition(threading.Thread):
                 if not p.over:
                     bw = int(min(56e6, max(1.5e6, 0.9 * p.rate)))
                     check(lib.bladerf_set_bandwidth(dev, RX(k), bw, None), "set_bandwidth")
+            fir_set, fir_note = bc.set_rx_fir(dev, c["rx_fir"], p.rate, p.over)
+            with self.lock:
+                self.stats.update(fpga_note=note, rxfir=fir_note)
             self._rf(dev, chans, "all")
             fmt = ch.FORMAT_SC8_Q7 if p.eight else ch.FORMAT_SC16_Q11
             # deep buffering so a slow repaint does not overflow the stream
             check(lib.bladerf_sync_config(dev, ch.RX_X2 if p.pair else ch.RX_X1, fmt,
                                           256, 65536, 32, 3500), "sync_config")
-            if not ch.wb_present(dev):
-                raise ch.BladeRFError("this bitstream has no channelizer (load the channelizer "
-                                      "FPGA image, --fpga)")
             ch.load(dev, p, lambda f: self._phase(f"loading taps {100 * f:.0f}%"))
             ch.set_mux(dev, True)
             check(lib.bladerf_enable_module(dev, RX(rxch), True), "enable RX")
@@ -244,7 +240,7 @@ class Acquisition(threading.Thread):
                         self._set_watch(kw["watch"])
                 st = lib.bladerf_sync_rx(dev, buf.ctypes.data, nsamp, None, 2000)
                 if st < 0:
-                    if "timed out" in lib.bladerf_strerror(st).decode().lower():
+                    if st == bc.ERR_TIMEOUT:
                         with self.lock:
                             self.stats["timeouts"] += 1
                         continue
@@ -264,9 +260,13 @@ class Acquisition(threading.Thread):
                         self.stats["phase"] = "streaming"
                         if p.sel is None:
                             pw = np.abs(fr) ** 2
-                            s = pw.sum(0)
-                            s[0] = np.nan                        # header slot (channel M/2)
-                            self.acc = s if self.acc is None else self.acc + s
+                            s, mx = pw.sum(0), pw.max(0)
+                            s[0] = mx[0] = np.nan                # header slot (channel M/2)
+                            if self.acc is None:
+                                self.acc, self.mx = s, mx
+                            else:
+                                self.acc += s
+                                np.fmax(self.mx, mx, out=self.mx)
                             self.nacc += len(m)
                             cols = {k: (k + M // 2) % M for k in self.rings}
                         else:
@@ -304,6 +304,8 @@ class Acquisition(threading.Thread):
                     pass
                 lib.bladerf_enable_module(dev, RX(0), False)
                 lib.bladerf_enable_module(dev, RX(1), False)
+                if fir_set:
+                    bc.restore_rx_fir(dev)
                 lib.bladerf_close(dev)
             with self.lock:
                 self.stats.update(running=False, phase="stopped")
@@ -312,49 +314,12 @@ class Acquisition(threading.Thread):
 # ---------------------------------------------------------------------------
 # GUI
 # ---------------------------------------------------------------------------
-class TableModel(QtCore.QAbstractTableModel):
-    def __init__(self, headers):
-        super().__init__()
-        self.headers = headers
-        self.rows = []
-        self.colors = []
-
-    def set_rows(self, rows, colors=None):
-        self.beginResetModel()
-        self.rows = rows
-        self.colors = colors or []
-        self.endResetModel()
-
-    def rowCount(self, parent=None):
-        return len(self.rows)
-
-    def columnCount(self, parent=None):
-        return len(self.headers)
-
-    def data(self, idx, role=QtCore.Qt.ItemDataRole.DisplayRole):
-        if role == QtCore.Qt.ItemDataRole.DisplayRole:
-            return self.rows[idx.row()][idx.column()]
-        if role == QtCore.Qt.ItemDataRole.ForegroundRole and idx.column() == 0 and self.colors:
-            return QtGui.QBrush(QtGui.QColor(self.colors[idx.row()]))
-        if role == QtCore.Qt.ItemDataRole.TextAlignmentRole:
-            return int(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
-        return None
-
-    def headerData(self, s, orient, role=QtCore.Qt.ItemDataRole.DisplayRole):
-        if role == QtCore.Qt.ItemDataRole.DisplayRole and orient == QtCore.Qt.Orientation.Horizontal:
-            return self.headers[s]
-        return None
-
-
-class Viewer(QtWidgets.QMainWindow):
+class Viewer(bc.Display, QtWidgets.QMainWindow):
     def __init__(self, args):
         super().__init__()
         self.setWindowTitle("bladeRF polyphase channelizer")
         self.fpga = args.fpga
         self.acq = None
-        self.ema = None
-        self.peak = None
-        self.wf = None
         self.zoom_ema = {}
         self.zoom_wf = None
         self.watch = []                      # channel indices k (all mode)
@@ -362,7 +327,6 @@ class Viewer(QtWidgets.QMainWindow):
         self.last_stats = (time.time(), 0, 0)
         self.fs = 2048.0
 
-        pg.setConfigOptions(antialias=False)
         central = QtWidgets.QWidget()
         self.setCentralWidget(central)
         lay = QtWidgets.QHBoxLayout(central)
@@ -372,14 +336,14 @@ class Viewer(QtWidgets.QMainWindow):
         box = QtWidgets.QGroupBox("Settings")
         box.setLayout(form)
         box.setFixedWidth(290)
-        lay.addWidget(box)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidget(box)
+        scroll.setWidgetResizable(True)
+        scroll.setFixedWidth(310)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        lay.addWidget(scroll)
 
-        self.preset = QtWidgets.QComboBox()
-        self.preset.addItem("Custom", None)
-        for p in PRESETS:
-            self.preset.addItem(p[0], p)
-        self.preset_info = QtWidgets.QLabel()
-        self.preset_info.setWordWrap(True)
+        self._preset_widgets(PRESETS)
         self.mode = QtWidgets.QComboBox()
         self.mode.addItems(["Normal (16-bit)", "Oversample (8-bit)"])
         self.mode.setCurrentIndex(1 if args.oversample else 0)
@@ -400,6 +364,7 @@ class Viewer(QtWidgets.QMainWindow):
         self.gain.setValue(args.gain)
         self.gain.setSuffix(" dB")
         self.gain.setKeyboardTracking(False)
+        self._rx_fir_widget(args)
         self.mbox = QtWidgets.QComboBox()
         for lm in range(3, 11):
             self.mbox.addItem(str(1 << lm), 1 << lm)
@@ -429,34 +394,21 @@ class Viewer(QtWidgets.QMainWindow):
         self.edge.setToolTip("Prototype filter -6 dB edge, in channel spacings from the centre.\n"
                              "0.5: adjacent channels cross at -6 dB (flat when summed).")
         self.test = QtWidgets.QCheckBox("Internal test source")
-        self.avg = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
-        self.avg.setRange(0, 95)
-        self.avg.setValue(70)
-        self.hold = QtWidgets.QCheckBox("Peak hold")
-        self.hold.setChecked(True)
-        reset = QtWidgets.QPushButton("Reset peak / watch list")
-        reset.clicked.connect(self.reset_all)
+        self._display_widgets("Fill the DC channel (k = 0, the LO / DC residue) from its\n"
+                              "neighbours.")
+        self.hide_spurs.setToolTip("Fill the channels holding a multiple of 38.4 MHz (the board's\n"
+                                   "reference clock, which leaks into the RX input) from their\n"
+                                   "neighbours. Cosmetic: a signal in such a channel is hidden too.")
         self.start_btn = QtWidgets.QPushButton("Start")
         self.start_btn.clicked.connect(self.toggle)
 
-        form.addRow("Preset", self.preset)
-        form.addRow(self.preset_info)
-        form.addRow("Mode", self.mode)
-        form.addRow("Sample rate", self.rate)
-        form.addRow("Input", self.input)
-        form.addRow("Center freq", self.freq)
-        form.addRow("RX gain", self.gain)
-        form.addRow("Channels (M)", self.mbox)
-        form.addRow("Output", self.outmode)
-        form.addRow("  Selected", self.chans)
-        form.addRow("Frame decimation", self.decim)
-        form.addRow("Output gain", self.outgain)
-        form.addRow("Filter edge", self.edge)
-        form.addRow(self.test)
-        form.addRow("Smoothing", self.avg)
-        form.addRow(self.hold)
-        form.addRow(reset)
-        form.addRow(self.start_btn)
+        bc.add_rows(form, [("Preset", self.preset), (None, self.preset_info), ("Mode", self.mode),
+                           ("Sample rate", self.rate), ("Input", self.input), ("Center freq", self.freq),
+                           ("RX gain", self.gain), (None, self.rx_fir), ("Channels (M)", self.mbox),
+                           ("Output", self.outmode), ("  Selected", self.chans),
+                           ("Frame decimation", self.decim), ("Output gain", self.outgain),
+                           ("Filter edge", self.edge), (None, self.test)]
+                    + self._display_rows() + [(None, self.start_btn)])
         self.info = QtWidgets.QLabel()
         self.info.setWordWrap(True)
         form.addRow(self.info)
@@ -464,28 +416,9 @@ class Viewer(QtWidgets.QMainWindow):
         # ---- plots
         mid = QtWidgets.QVBoxLayout()
         lay.addLayout(mid, 1)
-        self.spec = pg.PlotWidget()
-        self.spec.setLabel("left", "Channel power", units="dBFS")
-        self.spec.setLabel("bottom", "Frequency", units="Hz")
-        self.spec.showGrid(x=True, y=True, alpha=0.3)
-        self.spec.setYRange(-110, 0)
-        self.curve = self.spec.plot(pen=pg.mkPen("#4fc3f7", width=1), stepMode="center",
-                                    fillLevel=-200, brush=(79, 195, 247, 40))
-        self.peak_curve = self.spec.plot(pen=pg.mkPen((255, 255, 255, 90), width=1), stepMode="center")
+        self._build_spectrum(mid, "Channel power", step=True, yrange=(-110, 0))
         self.sel_curves = []
-        self.marker = pg.TextItem(anchor=(0.5, 1.2), color="w")
-        self.spec.addItem(self.marker)
         self.spec.scene().sigMouseClicked.connect(self.spec_clicked)
-        mid.addWidget(self.spec, 2)
-
-        self.wfplot = pg.PlotWidget()
-        self.wfplot.setLabel("bottom", "Frequency", units="Hz")
-        self.wfplot.setLabel("left", "Time (newest at top)")
-        self.wfimg = pg.ImageItem(axisOrder="row-major")
-        self.wfimg.setColorMap(pg.colormap.get("inferno"))
-        self.wfplot.addItem(self.wfimg)
-        self.wfplot.setXLink(self.spec)
-        mid.addWidget(self.wfplot, 2)
 
         self._build_detail_panel(lay)
 
@@ -493,31 +426,27 @@ class Viewer(QtWidgets.QMainWindow):
         self.statusBar().addWidget(self.status, 1)
 
         self.mode.currentIndexChanged.connect(self.mode_changed)
-        self.preset.currentIndexChanged.connect(lambda _: self.apply_preset())
         for sig in (self.mode.currentIndexChanged, self.rate.valueChanged, self.freq.valueChanged,
                     self.gain.valueChanged, self.mbox.currentIndexChanged,
-                    self.outmode.currentIndexChanged, self.chans.editingFinished):
+                    self.outmode.currentIndexChanged, self.chans.editingFinished, self.rx_fir.toggled):
             sig.connect(self._to_custom)
         self.mode_changed()
         self.rate.setValue(min(max(args.rate, self.rate.minimum() * 1e6), self.rate.maximum() * 1e6) / 1e6)
         for sig in (self.rate.valueChanged, self.input.currentIndexChanged, self.mbox.currentIndexChanged,
                     self.outmode.currentIndexChanged, self.chans.editingFinished,
                     self.decim.currentIndexChanged, self.outgain.valueChanged, self.edge.valueChanged,
-                    self.test.toggled):
+                    self.test.toggled, self.rx_fir.toggled):
             sig.connect(self.restart_if_running)
         self.outmode.currentIndexChanged.connect(lambda _: self.chans.setEnabled(self.outmode.currentIndex() == 1))
         self.chans.setEnabled(False)
         self.freq.valueChanged.connect(lambda v: self.live(freq=v * 1e6))
         self.gain.valueChanged.connect(lambda v: self.live(gain=v))
+        self.wfc_changed()
 
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(40)
         self.resize(1920, 950)
-        if args.preset is not None:
-            self.preset.setCurrentIndex(args.preset + 1)      # starts it
-        elif args.start:
-            self.toggle()
 
     # ---- channel detail panel
     def _build_detail_panel(self, lay):
@@ -608,7 +537,7 @@ class Viewer(QtWidgets.QMainWindow):
         row.addWidget(self.mag, 1)
         v.addWidget(roww)
 
-        self.table = TableModel(["k", "Centre MHz", "Power dBFS", "Peak dBFS", "Crest dB", "Stream"])
+        self.table = bc.TableModel(["k", "Centre MHz", "Power dBFS", "Peak dBFS", "Crest dB", "Stream"])
         tv = QtWidgets.QTableView()
         tv.setModel(self.table)
         tv.verticalHeader().setVisible(False)
@@ -620,13 +549,6 @@ class Viewer(QtWidgets.QMainWindow):
         v.addWidget(tv)
 
     # ---- configuration
-    def _to_custom(self, *_):
-        if self.preset.currentIndex() != 0:
-            self.preset.blockSignals(True)
-            self.preset.setCurrentIndex(0)
-            self.preset.blockSignals(False)
-            self.preset_info.setText("")
-
     def mode_changed(self):
         over = self.mode.currentIndex() == 1
         self.rate.blockSignals(True)
@@ -675,7 +597,7 @@ class Viewer(QtWidgets.QMainWindow):
             w.blockSignals(False)
         self.watch = [k for k in (chan_of(f * 1e6, freq, rate, M) for f in watch) if k is not None] \
             if mode == "all" else []
-        if self.acq and self.acq.is_alive():
+        if self.live_running():
             self.stop()
         self.start()
 
@@ -707,16 +629,17 @@ class Viewer(QtWidgets.QMainWindow):
                     watch=[k for k in self.watch if k != M // 2 and k < M][:ch.KMAX],
                     decim=self.decim.currentData(), gain_db=self.outgain.value(),
                     edge=self.edge.value(), rx2=self.input.currentIndex() == 1,
-                    test=self.test.isChecked())
+                    test=self.test.isChecked(), rx_fir=self.rx_fir.isChecked())
+
+    def spur_key(self, c):
+        if c["sel"] is not None:
+            return None               # spur maps: all-channel mode only
+        return ("channelizer", int(c["freq"]), int(c["rate"]), c["M"], c["gain"], c["edge"],
+                c["gain_db"], c["oversample"], c["rx2"], c["test"], c["decim"])
 
     def live(self, **kw):
-        if self.acq and self.acq.is_alive():
+        if self.live_running():
             self.acq.set_live(**kw)
-
-    def restart_if_running(self, *_):
-        if self.acq and self.acq.is_alive():
-            self.stop()
-            self.start()
 
     def start(self):
         try:
@@ -726,7 +649,7 @@ class Viewer(QtWidgets.QMainWindow):
         except ValueError as e:
             self.status.setText(f"cannot start: {e}")
             return
-        self.reset_peak()
+        self.reset_display()
         self.acq = Acquisition(c, self.fpga)
         self.fpga = None                 # load the bitstream once
         self.acq.start()
@@ -739,23 +662,10 @@ class Viewer(QtWidgets.QMainWindow):
             self.acq.join(timeout=5)
         self.start_btn.setText("Start")
 
-    def toggle(self):
-        if self.acq and self.acq.is_alive():
-            self.stop()
-        else:
-            self.start()
-
-    def reset_peak(self):
-        self.peak = None
-        self.ema = None
-        self.wf = None
+    def reset_display(self):
+        super().reset_display()
         self.zoom_ema = {}
         self.zoom_wf = None
-
-    def reset_all(self):
-        self.reset_peak()
-        if self.outmode.currentIndex() == 0:
-            self.clear_watch()
 
     # ---- watch list (all-channel mode)
     def clear_watch(self):
@@ -820,8 +730,8 @@ class Viewer(QtWidgets.QMainWindow):
             self.spec.removeItem(cur)
         self.sel_curves = []
         sel = c["sel"] is not None
-        self.curve.setVisible(not sel)
-        self.peak_curve.setVisible(not sel)
+        for cv in (self.curve, self.peak_curve, self.max_curve):
+            cv.setVisible(not sel)
         if sel:
             self.spec.setLabel("left", "Power", units="dBFS/bin")
             for i in range(len(c["sel"])):
@@ -831,14 +741,14 @@ class Viewer(QtWidgets.QMainWindow):
             self.spec.setLabel("left", "Channel power", units="dBFS")
             self.detail_info.setText("All channels: click a channel in the spectrum to watch it "
                                      "(click again to remove).")
-        self.span = None
+        self.span_key = None
         self._update_detail_list(c)
 
     # ---- display
     def tick(self):
         if not self.acq:
             return
-        pw, rings, st = self.acq.take()
+        res, rings, st = self.acq.take()
         c = self.acq.cfg
         p = self.acq.plan
         if st["error"]:
@@ -867,7 +777,7 @@ class Viewer(QtWidgets.QMainWindow):
             f"{'2-sample' if p.pair else '1-sample'} words | {fps:,.0f} frames/s, "
             f"USB {wps / 1e6:.2f} Msample/s | frames {st['frames']:,}  bad hdr {st['bad']}  "
             f"lost {st['lost']}  drop {st['drop']} | FPGA DROP {st['fpga_drop']}  SAT {st['fpga_sat']}"
-            f"{'  timeouts ' + str(st['timeouts']) if st['timeouts'] else ''}{hint}")
+            f"{'  timeouts ' + str(st['timeouts']) if st['timeouts'] else ''}{hint}{self.notes(st)}")
         sp = c["rate"] / p.M
         chrate = 2 * c["rate"] / p.M
         bps = 2 if p.eight else 4
@@ -881,55 +791,27 @@ class Viewer(QtWidgets.QMainWindow):
             f"FPGA computes {c['rate'] / (p.M // 2):,.0f} frames/s; {p.frame_rate:,.0f}/s sent "
             f"({mbs:.0f} MB/s, {'2' if p.pair else '1'} sample/word, shift {p.shift}).{note}")
 
-        if p.sel is None and pw is not None:
-            self._draw_all(c, p, pw)
+        if p.sel is None and res is not None:
+            self._draw_all(c, p, *res)
         if p.sel is not None:
             self._draw_sel(c, p, rings)
         self._draw_detail(c, p, rings, st.get("count", {}))
 
-    def _draw_all(self, c, p, pw):
+    def _draw_all(self, c, p, mean, peak, nfr):
         M = p.M
-        db = np.maximum(10 * np.log10(pw / self.fs ** 2 + 1e-30), DB_FLOOR)
-        a = self.avg.value() / 100.0
-        if self.ema is None or self.ema.shape != db.shape:
-            self.ema = db
-        else:
-            self.ema = np.where(np.isnan(db), db, a * self.ema + (1 - a) * db)
+        norm = self.fs ** 2
+        with np.errstate(divide="ignore", invalid="ignore"):
+            mean, peak = self.apply_spurs(mean[None] / norm, peak[None] / norm, np.array([nfr]), c)
+            mean = np.maximum(10 * np.log10(mean + 1e-30), DB_FLOOR)
+            peak = np.maximum(10 * np.log10(peak + 1e-30), DB_FLOOR)
         f = ch.natural_freqs(p, c["freq"])            # channel centres, natural order
         sp = c["rate"] / M
+        # a clock harmonic between two channel centres shows in both: hide +-1
+        # channel, or just its own when it sits on a centre
+        mean, peak = self.clean(mean, peak, [c["freq"]], f - c["freq"], False, M // 2, 0, 1)
         edges = np.r_[f - sp / 2, f[-1] + sp / 2]
-        span = (c["freq"], c["rate"], M)
-        if span != getattr(self, "span", None):
-            self.span = span
-            self.spec.setXRange(edges[0], edges[-1], padding=0)
-            self.wfplot.setYRange(0, WATERFALL_ROWS, padding=0)
-        y = np.nan_to_num(self.ema, nan=-200.0)
-        self.curve.setData(edges, y)
-        if self.hold.isChecked():
-            self.peak = y if self.peak is None or self.peak.shape != y.shape else np.fmax(self.peak, y)
-            self.peak_curve.setData(edges, self.peak)
-        else:
-            self.peak_curve.setData([], [])
-        e = y.copy()
-        e[M // 2] = -300.0                            # DC channel: LO residue
-        k = int(np.argmax(e))
-        self.marker.setText(f"{f[k] / 1e6:.4f} MHz  {e[k]:.1f} dBFS")
-        # keep the label inside the plot at the band edges
-        frac = k / max(M - 1, 1)
-        self.marker.setAnchor((0.0 if frac < 0.15 else 1.0 if frac > 0.85 else 0.5, 1.2))
-        self.marker.setPos(f[k], e[k])
-        row = np.nan_to_num(db, nan=np.nanmin(db) if np.isfinite(db).any() else -120)
-        if self.wf is None or self.wf.shape[1] != len(row):
-            self.wf = np.full((WATERFALL_ROWS, len(row)), float(np.median(row)), np.float32)
-            live = row[row > DB_FLOOR]
-            self.wf_idx, self.wf_lo = 0, float(np.percentile(live if len(live) else row, 5))
-        self.wf[self.wf_idx] = row
-        self.wf_idx = (self.wf_idx + 1) % WATERFALL_ROWS
-        live = row[row > DB_FLOOR]
-        self.wf_lo = 0.95 * self.wf_lo + 0.05 * float(np.percentile(live if len(live) else row, 5))
-        img = np.concatenate((self.wf[self.wf_idx:], self.wf[:self.wf_idx]))
-        self.wfimg.setImage(img, levels=(self.wf_lo, self.wf_lo + 60), autoLevels=False)
-        self.wfimg.setRect(QtCore.QRectF(edges[0], 0, edges[-1] - edges[0], WATERFALL_ROWS))
+        self.set_span((c["freq"], c["rate"], M), edges[0], edges[-1])
+        self.draw_spectrum(f, mean[0], peak[0], [M // 2], edges)   # DC channel: LO residue
 
     def _chan_spectrum(self, k, x, fs):
         """Smoothed spectrum (dBFS per bin) of the newest ZOOM_N samples."""
@@ -959,15 +841,10 @@ class Viewer(QtWidgets.QMainWindow):
             self.sel_curves[i].setData(fc + off[m], db[m])
             lo, hi = min(lo, fc - fs / 4), max(hi, fc + fs / 4)
             rows.append((fc + off[m], db[m]))
-        span = (c["freq"], c["rate"], p.M, tuple(p.sel))
-        if rows and span != getattr(self, "span", None):
-            self.span = span
-            pad = (hi - lo) * 0.05 + fs / 4
-            self.spec.setXRange(lo - pad, hi + pad, padding=0)
-            self.wfplot.setYRange(0, WATERFALL_ROWS, padding=0)
-            self.wf = None
         if not rows:
             return
+        pad = (hi - lo) * 0.05 + fs / 4
+        self.set_span((c["freq"], c["rate"], p.M, tuple(p.sel)), lo - pad, hi + pad)
         # waterfall: the channels' pass bands on a common frequency grid
         ncol = 1024
         x0, x1 = self.spec.plotItem.vb.viewRange()[0]
@@ -977,16 +854,7 @@ class Viewer(QtWidgets.QMainWindow):
             msk = (grid >= f[0]) & (grid <= f[-1])
             row[msk] = np.interp(grid[msk], f, d)
         floor = np.nanpercentile(row, 5) if np.isfinite(row).any() else -120
-        row = np.nan_to_num(row, nan=floor - 20)
-        if self.wf is None or self.wf.shape[1] != ncol:
-            self.wf = np.full((WATERFALL_ROWS, ncol), floor - 20, np.float32)
-            self.wf_idx, self.wf_lo = 0, floor
-        self.wf[self.wf_idx] = row
-        self.wf_idx = (self.wf_idx + 1) % WATERFALL_ROWS
-        self.wf_lo = 0.95 * self.wf_lo + 0.05 * floor
-        img = np.concatenate((self.wf[self.wf_idx:], self.wf[:self.wf_idx]))
-        self.wfimg.setImage(img, levels=(self.wf_lo, self.wf_lo + 60), autoLevels=False)
-        self.wfimg.setRect(QtCore.QRectF(x0, 0, x1 - x0, WATERFALL_ROWS))
+        self.push_waterfall(np.nan_to_num(row, nan=floor - 20), x0, x1)
 
     def _draw_detail(self, c, p, rings, counts):
         ks = self._watched(c)
@@ -1119,28 +987,12 @@ class Viewer(QtWidgets.QMainWindow):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--fpga", help="load this .rbf (channelizer revision) into the FPGA first")
+    ap = bc.arg_parser(__doc__, "channelizer", gain=30)
     ap.add_argument("--freq", type=float, default=2440e6)
     ap.add_argument("--rate", type=float, default=30.72e6)
-    ap.add_argument("--gain", type=int, default=30)
     ap.add_argument("-M", type=int, default=64)
     ap.add_argument("--oversample", action="store_true", help="start in 122.88 MSPS 8-bit mode")
-    ap.add_argument("--preset", type=int, help="start with preset N (0-based, see --list-presets)")
-    ap.add_argument("--list-presets", action="store_true")
-    ap.add_argument("--start", action="store_true", help="start streaming immediately")
-    args = ap.parse_args()
-    if args.list_presets:
-        for i, p in enumerate(PRESETS):
-            print(f"{i:2d}  {p[0]}")
-        return
-    if args.fpga and not os.path.isfile(args.fpga):
-        sys.exit(f"no such file: {args.fpga}")
-    app = QtWidgets.QApplication(sys.argv)
-    pg.setConfigOption("background", "#121212")
-    v = Viewer(args)
-    v.show()
-    sys.exit(app.exec())
+    bc.run(ap, PRESETS, Viewer)
 
 
 if __name__ == "__main__":

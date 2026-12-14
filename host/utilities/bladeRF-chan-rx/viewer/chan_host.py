@@ -1,84 +1,26 @@
 """Host-side helpers for the bladeRF 2.0 micro "channelizer" FPGA revision.
 
-libbladeRF through ctypes (no Python bindings needed), prototype design,
-bandwidth rules and a vectorized frame parser. Same rules and register map as
-bladeRF-chan-rx (src/bladerf_chan_rx.c) and DESIGN.md.
+Prototype design, bandwidth rules, register access and a vectorized frame
+parser. Same rules and register map as bladeRF-chan-rx (src/bladerf_chan_rx.c)
+and DESIGN.md. libbladeRF comes from ../../viewer-common/bladerf_common.py.
 """
-import ctypes as C
-import ctypes.util
 import math
+import os
 import sys
 from dataclasses import dataclass, field
 
 import numpy as np
 
-# ---------------------------------------------------------------------------
-# libbladeRF
-# ---------------------------------------------------------------------------
-FORMAT_SC16_Q11 = 0
-FORMAT_SC8_Q7 = 4
-RX_X1, RX_X2 = 0, 2
-GAIN_MGC = 1
-FEATURE_OVERSAMPLE = 1
-
-
-def RX(ch):
-    return (ch << 1) | 0
-
-
-def _load_lib():
-    for cand in ("libbladeRF.so.2", "/usr/local/lib/libbladeRF.so.2",
-                 ctypes.util.find_library("bladeRF")):
-        if not cand:
-            continue
-        try:
-            return C.CDLL(cand)
-        except OSError:
-            pass
-    sys.exit("libbladeRF not found (install it or set LD_LIBRARY_PATH)")
-
-
-lib = _load_lib()
-lib.bladerf_strerror.restype = C.c_char_p
-_sig = {
-    "bladerf_open": [C.POINTER(C.c_void_p), C.c_char_p],
-    "bladerf_close": [C.c_void_p],
-    "bladerf_load_fpga": [C.c_void_p, C.c_char_p],
-    "bladerf_enable_feature": [C.c_void_p, C.c_int, C.c_bool],
-    "bladerf_set_frequency": [C.c_void_p, C.c_int, C.c_uint64],
-    "bladerf_set_sample_rate": [C.c_void_p, C.c_int, C.c_uint, C.POINTER(C.c_uint)],
-    "bladerf_set_bandwidth": [C.c_void_p, C.c_int, C.c_uint, C.POINTER(C.c_uint)],
-    "bladerf_set_gain_mode": [C.c_void_p, C.c_int, C.c_int],
-    "bladerf_set_gain": [C.c_void_p, C.c_int, C.c_int],
-    "bladerf_sync_config": [C.c_void_p, C.c_int, C.c_int, C.c_uint, C.c_uint, C.c_uint, C.c_uint],
-    "bladerf_config_gpio_read": [C.c_void_p, C.POINTER(C.c_uint32)],
-    "bladerf_config_gpio_write": [C.c_void_p, C.c_uint32],
-    "bladerf_enable_module": [C.c_void_p, C.c_int, C.c_bool],
-    "bladerf_sync_rx": [C.c_void_p, C.c_void_p, C.c_uint, C.c_void_p, C.c_uint],
-    "bladerf_wishbone_master_read": [C.c_void_p, C.c_uint32, C.POINTER(C.c_uint32)],
-    "bladerf_wishbone_master_write": [C.c_void_p, C.c_uint32, C.c_uint32],
-}
-for _n, _a in _sig.items():
-    getattr(lib, _n).argtypes = _a
-    getattr(lib, _n).restype = C.c_int
-
-
-class BladeRFError(RuntimeError):
-    pass
-
-
-def check(status, what):
-    if status < 0:
-        raise BladeRFError(f"{what}: {lib.bladerf_strerror(status).decode()}")
-    return status
-
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "viewer-common"))
+from bladerf_common import (FEATURE_OVERSAMPLE, FORMAT_SC8_Q7, FORMAT_SC16_Q11, GAIN_MGC,  # noqa: E402,F401
+                            GPIO_RX_MUX_MASK, GPIO_RX_MUX_SHIFT, GPIO_WB_PRESENT, RX, RX_MUX_CUSTOM,
+                            RX_X1, RX_X2, BladeRFError, check, gpio_read, gpio_write, lib, wb_read,
+                            wb_write)
 
 # ---------------------------------------------------------------------------
 # Gateware interface (DESIGN.md §4)
 # ---------------------------------------------------------------------------
-RX_MUX_CHAN = 5
-GPIO_RX_MUX_SHIFT, GPIO_RX_MUX_MASK = 8, 0x7 << 8
-GPIO_WB_PRESENT = 1 << 6
+RX_MUX_CHAN = RX_MUX_CUSTOM
 REG_ID, REG_INFO, REG_CTRL, REG_STATUS = 0x000, 0x004, 0x008, 0x00C
 REG_DROP, REG_SAT, REG_OUT = 0x010, 0x014, 0x018
 REG_LIST0, REG_TAPS = 0x020, 0x8000
@@ -188,23 +130,7 @@ def plan(M, sel, rate, eight=False, over=False, decim=None, gain_db=0, edge=0.5,
 
 
 def wb_present(dev):
-    g = C.c_uint32()
-    check(lib.bladerf_config_gpio_read(dev, C.byref(g)), "config_gpio_read")
-    if not g.value & GPIO_WB_PRESENT:
-        return False
-    v = C.c_uint32()
-    check(lib.bladerf_wishbone_master_read(dev, REG_ID, C.byref(v)), "wishbone read")
-    return v.value == CHAN_ID
-
-
-def wb_read(dev, adr):
-    v = C.c_uint32()
-    check(lib.bladerf_wishbone_master_read(dev, adr, C.byref(v)), "wishbone read")
-    return v.value
-
-
-def wb_write(dev, adr, val):
-    check(lib.bladerf_wishbone_master_write(dev, adr, int(val) & 0xFFFFFFFF), "wishbone write")
+    return bool(gpio_read(dev) & GPIO_WB_PRESENT) and wb_read(dev, REG_ID) == CHAN_ID
 
 
 def load(dev, p, progress=None):
@@ -229,12 +155,10 @@ def load(dev, p, progress=None):
 
 
 def set_mux(dev, on):
-    g = C.c_uint32()
-    check(lib.bladerf_config_gpio_read(dev, C.byref(g)), "config_gpio_read")
-    v = g.value & ~GPIO_RX_MUX_MASK
+    v = gpio_read(dev) & ~GPIO_RX_MUX_MASK
     if on:
         v |= RX_MUX_CHAN << GPIO_RX_MUX_SHIFT
-    check(lib.bladerf_config_gpio_write(dev, v), "config_gpio_write")
+    gpio_write(dev, v)
 
 
 # ---------------------------------------------------------------------------
