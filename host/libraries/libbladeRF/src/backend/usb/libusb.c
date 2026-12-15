@@ -617,6 +617,104 @@ static int reset_and_reopen(libusb_context *context,
 }
 #endif
 
+#ifdef __ANDROID__
+/* Android: an app cannot enumerate /dev/bus/usb. It opens the bladeRF through
+ * UsbManager and passes the file descriptor here before bladerf_open(); the
+ * libusb backend then wraps that descriptor instead of scanning the bus.
+ * libusb_close() leaves a wrapped descriptor open, so one descriptor serves
+ * every bladerf_open() until the app closes its UsbDeviceConnection. */
+static intptr_t android_usb_fd = -1;
+
+API_EXPORT void CALL_CONV bladerf_set_android_usb_fd(intptr_t fd);
+
+API_EXPORT void CALL_CONV bladerf_set_android_usb_fd(intptr_t fd)
+{
+    android_usb_fd = fd;
+}
+
+static int android_open(void **driver, struct bladerf_devinfo *info_out)
+{
+    int status;
+    libusb_context *context = NULL;
+    libusb_device_handle *handle = NULL;
+    libusb_device *udev;
+    struct libusb_device_descriptor desc;
+    struct bladerf_lusb *lusb;
+
+    /* no bus scan in contexts created from now on */
+    libusb_set_option(NULL, LIBUSB_OPTION_NO_DEVICE_DISCOVERY);
+    status = libusb_init(&context);
+    if (status) {
+        log_error("Could not initialize libusb: %s\n",
+                  libusb_error_name(status));
+        return error_conv(status);
+    }
+
+    status = libusb_wrap_sys_device(context, android_usb_fd, &handle);
+    if (status < 0) {
+        log_debug("Could not wrap USB fd %d: %s\n", (int)android_usb_fd,
+                  libusb_error_name(status));
+        goto fail;
+    }
+
+    udev = libusb_get_device(handle);
+    if (!device_is_bladerf(udev)) {
+        status = LIBUSB_ERROR_NO_DEVICE;
+        goto fail;
+    }
+
+    bladerf_init_devinfo(info_out);
+    info_out->backend  = BLADERF_BACKEND_LIBUSB;
+    info_out->usb_bus  = libusb_get_bus_number(udev);
+    info_out->usb_addr = libusb_get_device_address(udev);
+    info_out->instance = 0;
+    if (libusb_get_device_descriptor(udev, &desc) == 0) {
+        if (libusb_get_string_descriptor_ascii(
+                handle, desc.iSerialNumber, (unsigned char *)&info_out->serial,
+                BLADERF_SERIAL_LENGTH) < 0) {
+            memset(info_out->serial, 0, BLADERF_SERIAL_LENGTH);
+        }
+        if (libusb_get_string_descriptor_ascii(
+                handle, desc.iManufacturer,
+                (unsigned char *)&info_out->manufacturer,
+                BLADERF_DESCRIPTION_LENGTH) < 0) {
+            memset(info_out->manufacturer, 0, BLADERF_DESCRIPTION_LENGTH);
+        }
+        if (libusb_get_string_descriptor_ascii(
+                handle, desc.iProduct, (unsigned char *)&info_out->product,
+                BLADERF_DESCRIPTION_LENGTH) < 0) {
+            memset(info_out->product, 0, BLADERF_DESCRIPTION_LENGTH);
+        }
+    }
+
+    status = libusb_claim_interface(handle, 0);
+    if (status < 0) {
+        log_debug("Failed to claim interface 0: %s\n",
+                  libusb_error_name(status));
+        goto fail;
+    }
+
+    lusb = (struct bladerf_lusb *) calloc(1, sizeof(lusb[0]));
+    if (lusb == NULL) {
+        libusb_release_interface(handle, 0);
+        status = LIBUSB_ERROR_NO_MEM;
+        goto fail;
+    }
+    lusb->context = context;
+    lusb->dev     = udev;
+    lusb->handle  = handle;
+    *driver = (void *) lusb;
+    return 0;
+
+fail:
+    if (handle != NULL) {
+        libusb_close(handle);
+    }
+    libusb_exit(context);
+    return error_conv(status);
+}
+#endif // __ANDROID__
+
 static int lusb_open(void **driver,
                      struct bladerf_devinfo *info_in,
                      struct bladerf_devinfo *info_out)
@@ -624,6 +722,12 @@ static int lusb_open(void **driver,
     int status;
     struct bladerf_lusb *lusb = NULL;
     libusb_context *context;
+
+#ifdef __ANDROID__
+    if (android_usb_fd >= 0) {
+        return android_open(driver, info_out);
+    }
+#endif
 
     /* Initialize libusb for device tree walking */
     status = libusb_init(&context);

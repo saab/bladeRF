@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Nuand bladeRF 2.0 micro (and bladeRF 1) -->
+    <usb-device vendor-id="11504" product-id="21072" />
+    <usb-device vendor-id="11504" product-id="21062" />
+</resources>
